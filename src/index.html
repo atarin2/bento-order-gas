@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <!-- 画面の見た目（style.html）をここに差し込む -->
+  <?!= include_('style') ?>
+</head>
+<body>
+  <!-- 画面の中身は script.html のプログラムが組み立てて、この中に入れる -->
+  <div id="app"><p class="loading">読み込み中…</p></div>
+
+  <!-- ダイアログ・お知らせ・通信中の表示を出す場所 -->
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" hidden></div>
+  <div id="busy" class="busy" hidden><div class="busy-box">通信中…</div></div>
+
+  <!-- 画面の動き（script.html）をここに差し込む -->
+  <?!= include_('script') ?>
+</body>
+</html>
