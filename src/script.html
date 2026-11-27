@@ -20,8 +20,14 @@
     staff: null,              // 担当者タブのデータ
     staffFilter: 'all',       // 人別一覧の絞り込み 'all'／'unpaid'
     editSetting: false,       // 今日の店の変更フォームを開いているか
-    images: { flyer: null, weekly: null },
+    menuAdminOpen: false,     // 担当者タブの「メニューと値段」を開いているか
+    menuFilter: '',           // 注文タブのメニューの絞り込みに入れた文字
+    adminFilter: '',          // 担当者タブの「メニューと値段」の絞り込みに入れた文字
+    images: { flyer: [], weekly: [] },   // チラシ・献立表の画像（1枚ずつ読む。複数枚のことがある）
     imageKey: '',             // どの店・日付の画像を読んだか
+    photos: null,             // 投稿された写真の一覧（注文画面を出した後に、別に読む）
+    photoKey: '',             // どの店・日付の写真を読んだか
+    photoCache: Object.create(null),   // 読み込み済みの大きい写真 { 写真ID: 画像のデータ }
     actAs: loadLocal('actAs') || '',   // テストモードで選んでいる利用者
     clockOffset: 0,           // サーバーの時計と端末の時計の差（ミリ秒）
     lastLoaded: 0,
@@ -96,6 +102,100 @@
   function toMinutes(t) {
     var m = String(t || '').match(/^(\d{1,2}):(\d{2})$/);
     return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  }
+
+  // ---- 絞り込み（品数の多い店で、品名の一部を入れて探す）----
+
+  /** メニューがこの数以上あるときに、絞り込みの欄を出す */
+  var FILTER_MIN_ITEMS = 12;
+
+  /**
+   * 比べやすいように文字をそろえる（全角と半角、大文字と小文字、カタカナとひらがな、空白のちがいを無視する）。
+   * 「唐揚げ」「から揚げ」「から揚」「からあげ」は店によって書き方がちがうので、どれで探しても見つかるようにそろえる。
+   */
+  function searchKey(text) {
+    var s = String(text === null || text === undefined ? '' : text);
+    if (s.normalize) s = s.normalize('NFKC');
+    return s.toLowerCase().replace(/\s+/g, '').replace(/[ァ-ヶ]/g, function (ch) {
+      return String.fromCharCode(ch.charCodeAt(0) - 0x60);
+    }).replace(/唐揚げ|唐揚|から揚げ|から揚|空揚げ|空揚/g, 'からあげ');
+  }
+
+  /** text が、query に書かれた言葉（空白で区切ったものすべて）を含むか */
+  function matchesSearch(text, query) {
+    var key = searchKey(text);
+    return String(query || '').split(/\s+/).every(function (word) {
+      return key.indexOf(searchKey(word)) >= 0;
+    });
+  }
+
+  /**
+   * 一覧を絞り込む。container の子のうち、searchText を持つ行は当てはまるものだけを残し、
+   * 見出し（class="menu-group"）は、その下に残る行があるときだけ出す。
+   * 1行も残らないときは emptyNote を表示する。
+   */
+  function applyListFilter(container, query, emptyNote) {
+    var heading = null;
+    var shown = 0;
+    Array.prototype.forEach.call(container.children, function (el) {
+      if (el.classList.contains('menu-group')) {
+        heading = el;
+        el.hidden = true;
+        return;
+      }
+      if (typeof el.searchText !== 'string') return;
+      var hit = !query || matchesSearch(el.searchText, query);
+      el.hidden = !hit;
+      if (hit) {
+        shown += 1;
+        if (heading) heading.hidden = false;
+      }
+    });
+    if (emptyNote) emptyNote.hidden = shown > 0;
+  }
+
+  /** 絞り込みの入力欄を作る。文字が変わるたびに onChange(入力された文字) を呼ぶ */
+  function filterInput(label, value, onChange) {
+    var input = h('input', {
+      class: 'input menu-filter',
+      type: 'search',
+      placeholder: label,
+      'aria-label': label,
+      autocomplete: 'off',
+      value: value || '',
+      oninput: function () { onChange(input.value); }
+    });
+    return input;
+  }
+
+  /**
+   * 品を選ぶプルダウンを作る。品数が多いときは、上に絞り込みの欄を付ける。
+   *   extraOption : 最後に必ず出す選択肢 { value, label }（「その他」など。無ければ null）
+   * → { nodes: 画面に置く要素, select: プルダウン, onchange: 選択が変わったときに呼んでほしい関数を入れる }
+   */
+  function buildMenuPicker(menus, extraOption) {
+    var select = h('select', { class: 'input' });
+    var picker = { select: select, nodes: [], onchange: null };
+    var fill = function (query) {
+      var previous = select.value;
+      clear(select);
+      menus.forEach(function (m) {
+        if (query && !matchesSearch(m.item + ' ' + (m.group || ''), query)) return;
+        append(select, h('option', { value: m.item }, m.item + '　' + yen(m.price)));
+      });
+      if (extraOption) append(select, h('option', { value: extraOption.value }, extraOption.label));
+      // 前に選んでいた品が残っていれば、そのままにする。そうでなければ、いちばん上の品を選ぶ
+      // （「その他」を選んでいたときも、絞り込んで品が見つかったら、その品に移る）
+      var keep = previous !== '' && !(extraOption && previous === extraOption.value);
+      if (keep) select.value = previous;
+      if ((!keep || select.selectedIndex < 0) && select.options.length > 0) select.selectedIndex = 0;
+      if (picker.onchange) picker.onchange();
+    };
+    select.addEventListener('change', function () { if (picker.onchange) picker.onchange(); });
+    if (menus.length >= FILTER_MIN_ITEMS) picker.nodes.push(filterInput('品名で絞り込み', '', fill));
+    picker.nodes.push(select);
+    fill('');
+    return picker;
   }
 
   function chip(text, kind) {
@@ -205,6 +305,7 @@
     if (boot.test && boot.test.enabled && boot.test.current) state.actAs = boot.test.current;
     if (!boot.order) return;
     if (previousDate && previousDate !== boot.order.dateKey) state.staff = null;   // 日付が変わった
+    state.photoKey = '';   // 画面を更新したときは、写真の一覧も読み直す（ほかの人の投稿を出すため）
     adoptOrderView(previousOrder, false);
   }
 
@@ -228,10 +329,38 @@
     var unchanged = previous &&
       previous.dateKey === order.dateKey &&
       JSON.stringify(previous.shop) === JSON.stringify(order.shop) &&
-      JSON.stringify(previous.myOrders) === JSON.stringify(order.myOrders);
+      sameSavedOrders(previous.myOrders, order.myOrders);
     var keep = !resetCartAlways && unchanged && isCartDirtyAgainst(previous.myOrders);
-    if (!keep) resetCart();
+    if (keep) syncCartPrices();
+    else resetCart();
+    // 店や日付が変わったら、メニューの絞り込みは解く
+    var sameShop = previous && previous.dateKey === order.dateKey && JSON.stringify(previous.shop) === JSON.stringify(order.shop);
+    if (!sameShop) {
+      state.menuFilter = '';
+      state.adminFilter = '';
+    }
     loadImagesIfNeeded();
+    loadPhotosIfNeeded();
+  }
+
+  /** 保存済みの注文が同じか（値段のちがいは見ない。値段はメニューの変更で変わることがあるため） */
+  function sameSavedOrders(a, b) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id !== b[i].id || a[i].item !== b[i].item || a[i].note !== b[i].note) return false;
+    }
+    return true;
+  }
+
+  /** 編集中の内容を残すとき、値段だけは最新に合わせる（だれかがメニューの値段を変えた場合のため） */
+  function syncCartPrices() {
+    var order = state.boot.order;
+    state.cart.forEach(function (c) {
+      var source = c.id
+        ? order.myOrders.filter(function (o) { return o.id === c.id; })[0]
+        : (c.other ? null : order.menus.filter(function (m) { return m.item === c.item; })[0]);
+      if (source) c.price = source.price;
+    });
   }
 
   // ===================================================================
@@ -300,6 +429,7 @@
     });
     var send = function () {
       call('apiSubmitMyOrders', { dateKey: o.dateKey, shop: o.shop.name, items: items }).then(function (res) {
+        state.menuFilter = '';   // 注文が済んだら、絞り込みは解く
         applyResponse(res, true);
         render();
         toast(items.length > 0 ? '注文を受け付けました' : '注文を取り消しました');
@@ -318,24 +448,32 @@
   // 画像（チラシ・献立表）
   // ===================================================================
 
+  /**
+   * チラシと献立表の画像を読む。1つの店にチラシが複数枚あることがあるので、1枚ずつ別々に読み、
+   * 読めたものから順に表示する。
+   */
   function loadImagesIfNeeded() {
     var o = state.boot.order;
-    var key = [o.dateKey, o.shop ? o.shop.name : '', o.hasFlyer, o.hasWeekly].join('|');
+    var counts = { flyer: o.flyerCount || 0, weekly: o.weeklyCount || 0 };
+    var key = [o.dateKey, o.shop ? o.shop.name : '', counts.flyer, counts.weekly].join('|');
     if (key === state.imageKey) return;
     state.imageKey = key;
-    state.images = { flyer: null, weekly: null };
+    state.images = { flyer: [], weekly: [] };
     ['flyer', 'weekly'].forEach(function (which) {
-      if (!(which === 'flyer' ? o.hasFlyer : o.hasWeekly)) return;
-      state.images[which] = { kind: 'loading' };
-      call('apiImage', { which: which }, { quiet: true }).then(function (res) {
-        if (state.imageKey !== key) return;   // 待っている間に店が変わった
-        state.images[which] = res;
-        refreshImages();
-      }, function () {
-        if (state.imageKey !== key) return;
-        state.images[which] = { kind: 'error', message: '画像を読み込めませんでした。' };
-        refreshImages();
-      });
+      for (var i = 0; i < counts[which]; i++) loadOneImage(which, i, key);
+    });
+  }
+
+  function loadOneImage(which, index, key) {
+    state.images[which][index] = { kind: 'loading' };
+    call('apiImage', { which: which, index: index }, { quiet: true }).then(function (res) {
+      if (state.imageKey !== key) return;   // 待っている間に店が変わった
+      state.images[which][index] = res;
+      refreshImages();
+    }, function () {
+      if (state.imageKey !== key) return;
+      state.images[which][index] = { kind: 'error', message: '画像を読み込めませんでした。' };
+      refreshImages();
     });
   }
 
@@ -348,37 +486,348 @@
 
   function fillImages(box) {
     [['flyer', 'チラシ（メニュー表）'], ['weekly', '今週の献立表']].forEach(function (pair) {
-      var image = state.images[pair[0]];
+      var pages = state.images[pair[0]] || [];
       var title = pair[1];
-      if (!image || image.kind === 'none') return;
-      var card = h('section', { class: 'card' }, h('h2', null, title));
-      if (image.kind === 'loading') {
-        append(card, h('p', { class: 'muted' }, '画像を読み込み中…'));
-      } else if (image.kind === 'image') {
-        append(card, h('button', { class: 'image-button', type: 'button', onclick: function () { openViewer(image.dataUrl, title); } },
-          h('img', { src: image.dataUrl, alt: title }),
-          h('span', { class: 'image-hint' }, 'タップで拡大')));
-      } else if (image.kind === 'pdf' || image.kind === 'link') {
-        if (image.message) append(card, h('p', { class: 'muted' }, image.message));
-        append(card, h('a', { class: 'btn', href: image.url, target: '_blank', rel: 'noopener' },
-          image.kind === 'pdf' ? 'PDFを開く' : '画像を開く'));
-      } else {
-        append(card, h('p', { class: 'notice' }, image.message || '画像を表示できません。'));
-      }
+      var total = pages.length;
+      if (total === 0 || pages.every(function (image) { return image.kind === 'none'; })) return;
+      var card = h('section', { class: 'card' }, h('h2', null, total > 1 ? title + '（' + total + '枚）' : title));
+
+      // 拡大したときは、読めている画像を全部つなげて見られるようにする
+      var shown = [];
+      pages.forEach(function (image) {
+        if (image.kind === 'image') shown.push(image.dataUrl);
+      });
+
+      pages.forEach(function (image, i) {
+        var label = total > 1 ? title + ' ' + (i + 1) + '枚目' : title;
+        if (image.kind === 'none') return;
+        if (image.kind === 'loading') {
+          append(card, h('p', { class: 'muted' }, (total > 1 ? (i + 1) + '枚目：' : '') + '画像を読み込み中…'));
+        } else if (image.kind === 'image') {
+          append(card, h('button', {
+            class: 'image-button',
+            type: 'button',
+            'aria-label': label + ' を拡大する',
+            onclick: function () { openViewer(shown, title, shown.indexOf(image.dataUrl)); }
+          },
+            h('img', { src: image.dataUrl, alt: label }),
+            h('span', { class: 'image-hint' }, total > 1 ? (i + 1) + '/' + total + '　タップで拡大' : 'タップで拡大')));
+        } else if (image.kind === 'pdf' || image.kind === 'link') {
+          if (image.message) append(card, h('p', { class: 'muted' }, image.message));
+          append(card, h('div', null, h('a', { class: 'btn', href: image.url, target: '_blank', rel: 'noopener' },
+            (image.kind === 'pdf' ? 'PDFを開く' : '画像を開く') + (total > 1 ? '（' + (i + 1) + '枚目）' : ''))));
+        } else {
+          append(card, h('p', { class: 'notice' }, (total > 1 ? (i + 1) + '枚目：' : '') + (image.message || '画像を表示できません。')));
+        }
+      });
       box.appendChild(card);
     });
   }
 
-  /** 画像を画面いっぱいに表示する。画像をタップすると拡大・縮小 */
-  function openViewer(src, title) {
+  /**
+   * 画像を画面いっぱいに表示する。画像をタップすると拡大・縮小。
+   * sources には画像を1枚（文字）か、複数枚（配列）で渡す。複数枚のときは縦に並べ、startIndex 枚目から見せる。
+   */
+  function openViewer(sources, title, startIndex) {
+    var list = Array.isArray(sources) ? sources : [sources];
     var viewer = h('div', { class: 'viewer' });
     var close = function () {
       if (viewer.parentNode) viewer.parentNode.removeChild(viewer);
     };
-    append(viewer,
-      h('button', { class: 'viewer-close', type: 'button', onclick: close }, '閉じる'),
-      h('img', { src: src, alt: title, onclick: function () { viewer.classList.toggle('zoomed'); } }));
+    append(viewer, h('button', { class: 'viewer-close', type: 'button', onclick: close }, '閉じる'));
+    var images = list.map(function (src, i) {
+      return h('img', {
+        src: src,
+        alt: list.length > 1 ? title + ' ' + (i + 1) + '枚目' : title,
+        onclick: function () { viewer.classList.toggle('zoomed'); }
+      });
+    });
+    append(viewer, images);
     document.body.appendChild(viewer);
+    if (startIndex > 0 && images[startIndex]) {
+      // 上にある画像の大きさが決まるたびに位置がずれるので、読み込みが終わるごとに合わせ直す
+      var jump = function () { images[startIndex].scrollIntoView(); };
+      jump();
+      images.slice(0, startIndex + 1).forEach(function (img) { img.addEventListener('load', jump); });
+    }
+  }
+
+  // ===================================================================
+  // 写真（届いた弁当の写真を投稿して、みんなで見る）
+  // ===================================================================
+
+  /** 写真の一覧を読む。注文画面を出した後に裏で読むので、写真を待たずに注文できる */
+  function loadPhotosIfNeeded() {
+    var o = state.boot.order;
+    var key = o.dateKey + '|' + (o.shop ? o.shop.name : '');
+    if (key === state.photoKey) return;
+    state.photoKey = key;
+    // 店や日付が変わったら、前の店の写真は出さない（読み直しのときは、読み終わるまで前の表示を残す）
+    if (!o.shop || (state.photos && (state.photos.shop !== o.shop.name || state.photos.dateKey !== o.dateKey))) {
+      state.photos = null;
+    }
+    if (!o.shop) return;
+    call('apiPhotos', {}, { quiet: true }).then(function (view) {
+      if (state.photoKey !== key) return;   // 待っている間に店が変わった
+      state.photos = view;
+      refreshPhotos();
+    }, function () { /* 写真が読めなくても、注文には影響しない */ });
+  }
+
+  /** 画像として表示してよいデータか（「data:image/…」の形だけを通す） */
+  function safeImage(value) {
+    return typeof value === 'string' && /^data:image\/(jpeg|png);base64,/.test(value) ? value : '';
+  }
+
+  function findPhotoGroup(itemName) {
+    if (!state.photos) return null;
+    return state.photos.items.filter(function (g) { return g.item === itemName; })[0] || null;
+  }
+
+  /** 写真の部分だけを描き直す（入力中の文字を消さないため、画面全体は描き直さない） */
+  function refreshPhotos() {
+    var card = $('photo-card');
+    if (card) card.parentNode.replaceChild(renderPhotoCard(), card);
+    Array.prototype.forEach.call(document.querySelectorAll('.menu-thumb-slot'), fillThumbSlot);
+  }
+
+  /** メニューの品の左に、その品のいちばん新しい写真を小さく出す */
+  function fillThumbSlot(slot) {
+    clear(slot);
+    var group = findPhotoGroup(slot.itemName);
+    if (!group) return;
+    var src = safeImage(group.thumb);
+    append(slot, h('button', {
+      class: 'thumb-btn',
+      type: 'button',
+      title: '写真を見る',
+      'aria-label': group.item + ' の写真を見る（' + group.count + '枚）',
+      onclick: function () { openGallery(group.item); }
+    },
+      src ? h('img', { src: src, alt: '' }) : h('span', { class: 'thumb-text' }, '写真'),
+      group.count > 1 ? h('span', { class: 'thumb-count' }, String(group.count)) : null));
+  }
+
+  function renderPhotoCard() {
+    var view = state.photos;
+    var card = h('section', { class: 'card', id: 'photo-card' },
+      h('div', { class: 'card-head' },
+        h('h2', null, 'みんなの写真'),
+        h('button', { class: 'btn btn-small', type: 'button', disabled: !view, onclick: function () { openPhotoDialog(''); } }, '写真を投稿')));
+    if (!view) {
+      append(card, h('p', { class: 'muted' }, '写真を読み込み中…'));
+      return card;
+    }
+    if (view.items.length === 0) {
+      append(card, h('p', { class: 'muted' }, 'この店の写真は、まだありません。届いた弁当の写真を投稿すると、量や雰囲気がみんなに伝わります。'));
+      return card;
+    }
+    append(card, h('div', { class: 'photo-grid' }, view.items.map(function (g) {
+      var src = safeImage(g.thumb);
+      return h('button', {
+        class: 'photo-tile',
+        type: 'button',
+        'aria-label': g.item + ' の写真を見る（' + g.count + '枚）',
+        onclick: function () { openGallery(g.item); }
+      },
+        src ? h('img', { src: src, alt: '' }) : h('span', { class: 'thumb-text' }, '写真'),
+        h('span', { class: 'tile-name' }, g.item),
+        h('span', { class: 'tile-sub' }, g.photos[0].label + (g.count > 1 ? '・' + g.count + '枚' : '')));
+    })));
+    return card;
+  }
+
+  /** ある品の写真を見る。いちばん新しい写真を大きく出し、ほかの写真はボタンで切り替える */
+  function openGallery(itemName) {
+    var group = findPhotoGroup(itemName);
+    if (!group) return;
+    var current = null;
+    var stage = h('div', { class: 'gallery-stage' });
+    var caption = h('p', { class: 'gallery-caption' });
+    var list = h('div', { class: 'gallery-list' });
+
+    var showImage = function (dataUrl) {
+      var src = safeImage(dataUrl);
+      clear(stage);
+      if (!src) {
+        append(stage, h('p', { class: 'notice' }, '写真を表示できませんでした。'));
+        return;
+      }
+      append(stage, h('button', {
+        class: 'image-button',
+        type: 'button',
+        'aria-label': itemName + ' の写真を拡大する',
+        onclick: function () { openViewer(src, itemName + ' の写真'); }
+      },
+        h('img', { src: src, alt: itemName + ' の写真' }),
+        h('span', { class: 'image-hint' }, 'タップで拡大')));
+    };
+    var show = function (photo) {
+      current = photo;
+      caption.textContent = photo.label + '　' + photo.by + ' さんが投稿';
+      Array.prototype.forEach.call(list.children, function (button) {
+        button.classList.toggle('active', button.photoId === photo.id);
+      });
+      if (state.photoCache[photo.id]) {
+        showImage(state.photoCache[photo.id]);
+        return;
+      }
+      clear(stage);
+      append(stage, h('p', { class: 'muted' }, '写真を読み込み中…'));
+      call('apiPhotoImage', { id: photo.id }, { quiet: true }).then(function (res) {
+        state.photoCache[photo.id] = res.dataUrl;
+        if (current === photo) showImage(res.dataUrl);
+      }, function (error) {
+        if (current !== photo) return;
+        clear(stage);
+        append(stage, h('p', { class: 'notice' }, String(error && error.message ? error.message : error).replace(/^Error:\s*/, '')));
+      });
+    };
+
+    if (group.photos.length > 1) {
+      group.photos.forEach(function (photo) {
+        var button = h('button', { class: 'btn btn-small', type: 'button', onclick: function () { show(photo); } }, photo.label + '　' + photo.by);
+        button.photoId = photo.id;
+        append(list, button);
+      });
+    }
+
+    var remove = function () {
+      confirmDialog('この写真を消します。よろしいですか？\n（だれが消したかは記録されます）', '消す', true).then(function (yes) {
+        if (!yes) return;
+        call('apiPhotoDelete', { id: current.id }).then(function (view) {
+          closeModal();
+          state.photos = view;
+          refreshPhotos();
+          toast('写真を消しました');
+        }, fail);
+      });
+    };
+
+    openModal(itemName,
+      [stage, caption, list,
+        group.count > group.photos.length
+          ? h('p', { class: 'muted' }, '新しい' + group.photos.length + '枚を表示しています（全部で' + group.count + '枚）。')
+          : null],
+      [h('button', { class: 'btn btn-danger', type: 'button', onclick: remove }, 'この写真を消す'),
+        h('button', { class: 'btn', type: 'button', onclick: function () { closeModal(); openPhotoDialog(itemName); } }, 'この品の写真を投稿'),
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: closeModal }, '閉じる')]);
+    show(group.photos[0]);
+  }
+
+  /** 写真を投稿するダイアログ。presetItem を渡すと、その品を最初に選んでおく */
+  function openPhotoDialog(presetItem) {
+    var o = state.boot.order;
+    var view = state.photos;
+    if (!o.shop || !view) return;
+    if (view.remaining <= 0) {
+      alertDialog('写真の投稿は、1人1日' + view.perDay + '枚までです。');
+      return;
+    }
+    // 品の候補：自分が注文した品 → メニューの品
+    var names = [];
+    var addName = function (name) { if (name && names.indexOf(name) < 0) names.push(name); };
+    o.myOrders.forEach(function (x) { addName(x.item); });
+    addName(presetItem);
+    o.menus.forEach(function (m) { addName(m.item); });
+    if (names.length === 0) {
+      alertDialog('写真を付けられる品がありません。先に注文するか、メニューを登録してください。');
+      return;
+    }
+
+    var select = h('select', { class: 'input' }, names.map(function (name) { return h('option', { value: name }, name); }));
+    if (presetItem) select.value = presetItem;
+    var fileInput = h('input', { class: 'file-input', type: 'file', accept: 'image/*' });
+    var preview = h('div', { class: 'photo-preview' });
+    var prepared = null;   // 縮めた写真 { image, thumb }
+
+    var send = function () {
+      if (!prepared) return;
+      call('apiPhotoUpload', { dateKey: o.dateKey, shop: o.shop.name, item: select.value, image: prepared.image, thumb: prepared.thumb })
+        .then(function (newView) {
+          closeModal();
+          state.photos = newView;
+          refreshPhotos();
+          toast('写真を投稿しました');
+        }, fail);
+    };
+    var sendButton = h('button', { class: 'btn btn-primary', type: 'button', disabled: true, onclick: send }, '投稿する');
+
+    fileInput.addEventListener('change', function () {
+      prepared = null;
+      sendButton.disabled = true;
+      clear(preview);
+      var file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      append(preview, h('p', { class: 'muted' }, '写真を準備中…'));
+      preparePhoto(file).then(function (result) {
+        prepared = result;
+        clear(preview);
+        append(preview, h('img', { src: result.image, alt: '選んだ写真' }));
+        sendButton.disabled = false;
+      }, function (error) {
+        clear(preview);
+        append(preview, h('p', { class: 'notice' }, error && error.message ? error.message : 'この写真は読めませんでした。'));
+      });
+    });
+
+    openModal('写真を投稿',
+      [field('どの品の写真ですか', select),
+        field('写真（撮るか、選ぶ）', fileInput),
+        preview,
+        h('p', { class: 'notice' }, '人の顔、氏名、校内の掲示物が写っていないことを確かめてください。投稿した写真は、このアプリに登録している全員が見られます。'),
+        h('p', { class: 'muted' }, '写真は、送る前に小さくします（撮影場所などの情報は残りません）。今日はあと' + view.remaining + '枚投稿できます。')],
+      [h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'やめる'), sendButton]);
+  }
+
+  /**
+   * 選ばれた写真を、送る前に端末の中で小さくする。
+   * ・長辺を決まった大きさまで縮めて、JPEG に作り直す（通信量と、ドライブの容量を抑えるため）。
+   * ・作り直した画像には、撮影場所などの付加情報（EXIF）は入らない。
+   * ・一覧用の小さい画像も、一緒に作る。
+   * → { image, thumb }（どちらも「data:image/jpeg;base64,…」の形の文字）
+   */
+  function preparePhoto(file) {
+    var limits = state.boot.limits;
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        var image = shrinkToJpeg(img, limits.photoLongEdge, limits.photoMaxBytes, [0.82, 0.7, 0.55, 0.4]);
+        var thumb = shrinkToJpeg(img, limits.thumbLongEdge, limits.thumbMaxBytes, [0.7, 0.55, 0.4, 0.3]);
+        URL.revokeObjectURL(url);
+        if (image && thumb) resolve({ image: image, thumb: thumb });
+        else reject(new Error('この写真は小さくできませんでした。別の写真でお試しください。'));
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error('この写真は読めませんでした。JPG か PNG の写真を選んでください（iPhone の HEIC 形式は、ブラウザによっては読めません）。'));
+      };
+      img.src = url;
+    });
+  }
+
+  /** 画像を、長辺が longEdge 以下の JPEG にする。maxBytes に収まるまで画質を下げる。収まらなければ null */
+  function shrinkToJpeg(img, longEdge, maxBytes, qualities) {
+    var width = img.naturalWidth;
+    var height = img.naturalHeight;
+    if (!width || !height) return null;
+    var scale = Math.min(1, longEdge / Math.max(width, height));
+    var canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    var context = canvas.getContext('2d');
+    if (!context) return null;
+    context.fillStyle = '#ffffff';   // 透明な部分（PNG など）は白にする
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(img, 0, 0, canvas.width, canvas.height);
+    var prefix = 'data:image/jpeg;base64,';
+    for (var i = 0; i < qualities.length; i++) {
+      var dataUrl = canvas.toDataURL('image/jpeg', qualities[i]);
+      if (dataUrl.slice(0, prefix.length) !== prefix) return null;
+      if ((dataUrl.length - prefix.length) * 3 / 4 <= maxBytes) return dataUrl;
+    }
+    return null;
   }
 
   // ===================================================================
@@ -544,6 +993,7 @@
     append(main, images);
     if (!closed) append(main, renderMenuCard(o));
     append(main, renderCartCard(o, closed));
+    append(main, renderPhotoCard());
     if (!closed) append(main, renderStickyBar());
     return main;
   }
@@ -564,21 +1014,53 @@
         h('span', { id: 'countdown', class: 'chip ' + (closed ? 'chip-bad' : 'chip-ok') }, countdownText())));
   }
 
+  /** 値段が変えられたことのお知らせ（例 "11/27(金) 見本 花子さんが 500円→550円 に変更"） */
+  function changedText(c) {
+    return c.label + ' ' + c.by + 'さんが ' + yen(c.from) + '→' + yen(c.to) + ' に変更';
+  }
+
   function renderMenuCard(o) {
     var list = h('div', { class: 'menu-list' });
+    var hasGroups = o.menus.some(function (m) { return !!m.group; });
+    var lastGroup = null;
     o.menus.forEach(function (m) {
-      append(list, h('button', {
-        class: 'menu-item',
-        type: 'button',
-        onclick: function () { addToCart({ item: m.item, price: m.price, note: '', other: false }); }
-      },
-        h('span', { class: 'menu-name' }, m.item),
-        h('span', { class: 'menu-price' }, yen(m.price)),
-        h('span', { class: 'menu-add', 'aria-hidden': 'true' }, '＋')));
+      // 分類が変わるところに見出しを出す（分類を1つも使っていない店では出さない）
+      var group = m.group || '';
+      if (hasGroups && group !== lastGroup) {
+        append(list, h('h3', { class: 'menu-group' }, group || 'そのほか'));
+        lastGroup = group;
+      }
+      var slot = h('span', { class: 'menu-thumb-slot' });   // 写真があれば、ここに小さく出す
+      slot.itemName = m.item;
+      fillThumbSlot(slot);
+      var row = h('div', { class: 'menu-row' },
+        slot,
+        h('button', {
+          class: 'menu-item',
+          type: 'button',
+          onclick: function () { addToCart({ item: m.item, price: m.price, note: '', other: false }); }
+        },
+          h('span', { class: 'menu-name' },
+            m.item,
+            m.changed ? h('span', { class: 'menu-changed' }, changedText(m.changed)) : null),
+          h('span', { class: 'menu-price' }, yen(m.price)),
+          h('span', { class: 'menu-add', 'aria-hidden': 'true' }, '＋')));
+      row.searchText = m.item + ' ' + group;
+      append(list, row);
     });
     if (o.menus.length === 0) {
       append(list, h('p', { class: 'muted' }, 'この店のメニューは、まだ登録されていません。下の「その他」から品名と値段を入力して注文できます。'));
     }
+
+    // 品数が多い店では、品名で絞り込める欄を出す
+    var noMatch = h('p', { class: 'muted', hidden: true }, '当てはまる品がありません。言葉を短くするか、下の「その他」から入力してください。');
+    var filter = o.menus.length >= FILTER_MIN_ITEMS
+      ? filterInput('品名で絞り込み（例：からあげ）', state.menuFilter, function (text) {
+        state.menuFilter = text;
+        applyListFilter(list, text, noMatch);
+      })
+      : null;
+    if (filter && state.menuFilter) applyListFilter(list, state.menuFilter, noMatch);
 
     // その他（メニューにない品）
     var limits = state.boot.limits;
@@ -602,12 +1084,111 @@
       h('div', null, h('button', { class: 'btn', type: 'submit' }, '自分の注文に入れる')));
 
     return h('section', { class: 'card' },
-      h('h2', null, 'メニュー'),
+      h('h2', null, o.menus.length >= FILTER_MIN_ITEMS ? 'メニュー（' + o.menus.length + '品）' : 'メニュー'),
       h('p', { class: 'muted' }, '品をタップすると、下の「自分の注文」に入ります。'),
+      filter,
       list,
+      noMatch,
+      o.menus.length > 0
+        ? h('div', null, h('button', {
+          class: 'link-btn',
+          type: 'button',
+          onclick: function () { openPriceDialog(o.shop.name, o.menus, {}); }
+        }, '値段がちがっていたら（値段を直す）'))
+        : null,
       h('details', { class: 'other', open: o.menus.length === 0 },
         h('summary', null, 'メニューにない品を注文する（その他）'),
         otherForm));
+  }
+
+  /**
+   * メニューの値段を変えるダイアログ（注文タブ・担当者タブの両方から使う）。
+   *   shopName : 店名
+   *   menus    : その店のメニュー [{ item, price, ordered }]。ordered は、今日この値段で入っている注文の件数
+   *   options  : { item（この品に決め打ちする）, newPrice（最初に入れておく値段）,
+   *               staffDateKey（担当者タブから開いたときの、表示中の日付）, title }
+   */
+  function openPriceDialog(shopName, menus, options) {
+    var locked = menus.filter(function (m) { return m.item === options.item; })[0] || null;
+    var picker = buildMenuPicker(menus, null);   // 品数が多い店では、絞り込みの欄が付く
+    var select = picker.select;
+    /** いま選ばれている品（絞り込みで1つも残っていないときは null） */
+    var current = function () {
+      return locked || menus.filter(function (m) { return m.item === select.value; })[0] || null;
+    };
+    var priceInput = h('input', {
+      class: 'input', type: 'text', inputmode: 'numeric', maxlength: 7, placeholder: '新しい値段（円）',
+      value: options.newPrice ? String(options.newPrice) : ''
+    });
+    var preview = h('p', { class: 'price-preview' });
+    var fixBox = h('input', { type: 'checkbox', checked: true });
+    var fixText = h('span');
+    var fixRow = h('label', { class: 'check check-wide' }, fixBox, fixText);
+    var fixNote = h('p', { class: 'muted' }, '支払い済みの人の注文を直すと「要確認」と表示されます（差額を受け渡す目印です）。');
+
+    var refresh = function () {
+      var m = current();
+      if (!m) {
+        preview.textContent = '当てはまる品がありません。';
+        fixRow.hidden = true;
+        fixNote.hidden = true;
+        return;
+      }
+      var next = parsePrice(priceInput.value);
+      if (next === null || next === m.price) {
+        preview.textContent = '今の値段：' + yen(m.price);
+      } else {
+        var diff = next - m.price;
+        preview.textContent = yen(m.price) + ' → ' + yen(next) + '（' + (diff > 0 ? '+' : '−') + yen(Math.abs(diff)) + '）';
+      }
+      var ordered = m.ordered || 0;
+      fixRow.hidden = ordered === 0;
+      fixNote.hidden = ordered === 0;
+      fixText.textContent = '今日すでに入っている注文 ' + ordered + '件も、新しい値段に直す';
+    };
+    picker.onchange = refresh;
+    priceInput.addEventListener('input', refresh);
+    refresh();
+
+    var save = function () {
+      var m = current();
+      if (!m) { alertDialog('品を選んでください。'); return; }
+      var next = parsePrice(priceInput.value);
+      if (next === null) { alertDialog('新しい値段を、数字で入力してください。'); return; }
+      if (next === m.price) { alertDialog('今の値段（' + yen(m.price) + '）と同じです。'); return; }
+      var send = function () {
+        call('apiChangePrice', {
+          shop: shopName,
+          item: m.item,
+          expectedPrice: m.price,
+          newPrice: next,
+          fixToday: !fixRow.hidden && fixBox.checked,
+          dateKey: options.staffDateKey || ''
+        }).then(function (res) {
+          closeModal();
+          applyResponse(res, false);
+          render();
+          toast(res.fixed > 0 ? '値段を変更しました（今日の注文 ' + res.fixed + '件も直しました）' : '値段を変更しました');
+        }, fail);
+      };
+      // 2倍より高い・半分より安いときは、入力まちがいかもしれないので確かめる
+      if (next > m.price * 2 || next * 2 < m.price) {
+        confirmDialog('値段が大きく変わります。\n\n' + m.item + '\n' + yen(m.price) + ' → ' + yen(next) + '\n\nまちがいありませんか？', '変更する', true)
+          .then(function (yes) { if (yes) send(); });
+      } else {
+        send();
+      }
+    };
+
+    openModal(options.title || '値段を直す',
+      [locked ? h('div', { class: 'static-item' }, locked.item) : h('div', { class: 'field' }, h('span', null, '品'), picker.nodes),
+        field('新しい値段（円）', priceInput),
+        preview,
+        fixRow,
+        fixNote,
+        h('p', { class: 'muted' }, '変更は全員のメニューにすぐ反映されます。だれが変えたかは記録され、「担当者」タブから元に戻せます。過去の日の注文は変わりません。')],
+      [h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'やめる'),
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: save }, options.okLabel || '変更する')]);
   }
 
   /** 入力された値段を数字にする。全角数字や「円」「,」も読む。読めなければ null */
@@ -776,7 +1357,7 @@
     append(main, renderSettingCard(s));
     if (s.shop) {
       append(main, renderSummaryCard(s), renderPeopleCard(s));
-      if (s.customMenus.length > 0) append(main, renderCustomMenus(s));
+      if (s.menus.length > 0 || s.priceHistory.length > 0) append(main, renderMenuAdmin(s));
     }
     return main;
   }
@@ -1004,15 +1585,66 @@
     return m ? Number(m[1]) + '/' + Number(m[2]) + ' ' + Number(m[3]) + ':' + m[4] : '';
   }
 
-  function renderCustomMenus(s) {
-    var details = h('details', null, h('summary', null, '手入力で増えたメニュー（' + s.customMenus.length + '件）'));
-    append(details, h('p', { class: 'muted' }, '注文画面の「その他」から追加された品です。品名や値段のまちがいを直したり、不要な品を削除したりできます。'));
-    s.customMenus.forEach(function (m) {
-      append(details, h('div', { class: 'custom-row' },
-        h('span', { class: 'menu-name' }, m.item),
+  /** メニューと値段（値段の変更、変更の履歴、手入力で増えた品の名前の修正・削除） */
+  function renderMenuAdmin(s) {
+    var details = h('details', { open: state.menuAdminOpen }, h('summary', null, 'メニューと値段（' + s.menus.length + '品）'));
+    // 画面を描き直しても、開いたまま・閉じたままにする
+    details.addEventListener('toggle', function () { state.menuAdminOpen = details.open; });
+    append(details, h('p', { class: 'muted' }, '値段が変わっていたら、ここで直せます。「手入力」は、注文画面の「その他」から追加された品です。'));
+
+    var rows = h('div', { class: 'admin-rows' });
+    var hasGroups = s.menus.some(function (m) { return !!m.group; });
+    var lastGroup = null;
+    s.menus.forEach(function (m) {
+      var group = m.group || '';
+      if (hasGroups && group !== lastGroup) {
+        append(rows, h('h3', { class: 'menu-group' }, group || 'そのほか'));
+        lastGroup = group;
+      }
+      var custom = m.kind === '手入力';
+      var row = h('div', { class: 'custom-row' },
+        h('span', { class: 'menu-name' }, m.item, custom ? chip('手入力', 'info') : null),
         h('span', { class: 'menu-price' }, yen(m.price)),
-        h('button', { class: 'btn btn-small', type: 'button', onclick: function () { openMenuDialog(s, m); } }, '修正・削除')));
+        h('button', {
+          class: 'btn btn-small',
+          type: 'button',
+          onclick: function () { openPriceDialog(s.shop.name, s.menus, { item: m.item, staffDateKey: s.dateKey }); }
+        }, '値段を変える'),
+        custom
+          ? h('button', { class: 'btn btn-small', type: 'button', onclick: function () { openMenuDialog(s, m); } }, '名前・削除')
+          : null);
+      row.searchText = m.item + ' ' + group;
+      append(rows, row);
     });
+    // 品数が多い店では、品名で絞り込める欄を出す
+    var noMatch = h('p', { class: 'muted', hidden: true }, '当てはまる品がありません。');
+    if (s.menus.length >= FILTER_MIN_ITEMS) {
+      append(details, filterInput('品名で絞り込み', state.adminFilter, function (text) {
+        state.adminFilter = text;
+        applyListFilter(rows, text, noMatch);
+      }));
+      if (state.adminFilter) applyListFilter(rows, state.adminFilter, noMatch);
+    }
+    append(details, rows, noMatch);
+
+    if (s.priceHistory.length > 0) {
+      append(details, h('h3', { class: 'sub-head' }, '値段の変更履歴'));
+      s.priceHistory.forEach(function (x) {
+        append(details, h('div', { class: 'history-row' },
+          h('div', { class: 'history-text' },
+            h('div', null, x.item + '　' + yen(x.from) + ' → ' + yen(x.to)),
+            h('div', { class: 'muted' }, shortStamp(x.at) + '　' + x.by + (x.fixed > 0 ? '（その日の注文 ' + x.fixed + '件も修正）' : ''))),
+          x.canUndo
+            ? h('button', {
+              class: 'btn btn-small',
+              type: 'button',
+              onclick: function () {
+                openPriceDialog(s.shop.name, s.menus, { item: x.item, newPrice: x.from, staffDateKey: s.dateKey, title: '値段を元に戻す', okLabel: '元に戻す' });
+              }
+            }, '元に戻す')
+            : null));
+      });
+    }
     return h('section', { class: 'card' }, details);
   }
 
@@ -1055,13 +1687,13 @@
     var nameInput = h('input', { class: 'input', type: 'text', maxlength: limits.personNameLength, list: listId, value: personName, placeholder: '氏名を入力するか、候補から選ぶ', autocomplete: 'off' });
     var dataList = h('datalist', { id: listId }, s.names.map(function (n) { return h('option', { value: n }); }));
 
-    var select = h('select', { class: 'input' });
-    s.menus.forEach(function (m) { append(select, h('option', { value: m.item }, m.item + '　' + yen(m.price))); });
-    append(select, h('option', { value: OTHER }, 'その他（品名と値段を入力）'));
+    // 品数が多い店では、絞り込みの欄が付く。「その他」は、絞り込んでも必ず選べる
+    var picker = buildMenuPicker(s.menus, { value: OTHER, label: 'その他（品名と値段を入力）' });
+    var select = picker.select;
     var otherName = h('input', { class: 'input', type: 'text', maxlength: limits.itemNameLength, placeholder: '品名' });
     var otherPrice = h('input', { class: 'input', type: 'text', inputmode: 'numeric', maxlength: 7, placeholder: '値段（円）' });
     var otherBox = h('div', { class: 'two-col', hidden: select.value !== OTHER }, otherName, otherPrice);
-    select.addEventListener('change', function () { otherBox.hidden = select.value !== OTHER; });
+    picker.onchange = function () { otherBox.hidden = select.value !== OTHER; };
     var noteInput = h('input', { class: 'input', type: 'text', maxlength: limits.noteLength, placeholder: '備考（ご飯大盛りなど）' });
 
     var add = function () {
@@ -1077,17 +1709,17 @@
       }, fail);
     };
     openModal(personName ? personName + ' さんに品を追加' : '代理で注文を追加',
-      [field('氏名', nameInput), dataList, field('品', select), otherBox, field('備考', noteInput),
+      [field('氏名', nameInput), dataList, h('div', { class: 'field' }, h('span', null, '品'), picker.nodes), otherBox, field('備考', noteInput),
         s.isToday ? null : h('p', { class: 'notice' }, s.label + ' の注文として追加します。')],
       [h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'やめる'),
         h('button', { class: 'btn btn-primary', type: 'button', onclick: add }, '追加する')]);
   }
 
-  /** 手入力メニューの修正・削除 */
+  /** 手入力メニューの名前の修正・削除（値段は「値段を変える」から直す） */
   function openMenuDialog(s, menu) {
     var limits = state.boot.limits;
     var nameInput = h('input', { class: 'input', type: 'text', maxlength: limits.itemNameLength, value: menu.item });
-    var priceInput = h('input', { class: 'input', type: 'text', inputmode: 'numeric', maxlength: 7, value: String(menu.price) });
+    var added = s.customMenus.filter(function (c) { return c.item === menu.item; })[0];
     var done = function (message) {
       return function (res) {
         closeModal();
@@ -1097,7 +1729,7 @@
       };
     };
     var save = function () {
-      call('apiMenuUpdate', { dateKey: s.dateKey, shop: s.shop.name, item: menu.item, newItem: nameInput.value, newPrice: priceInput.value })
+      call('apiMenuUpdate', { dateKey: s.dateKey, shop: s.shop.name, item: menu.item, newItem: nameInput.value, newPrice: menu.price })
         .then(done('メニューを修正しました'), fail);
     };
     var remove = function () {
@@ -1105,9 +1737,9 @@
         if (yes) call('apiMenuDelete', { dateKey: s.dateKey, shop: s.shop.name, item: menu.item }).then(done('メニューから削除しました'), fail);
       });
     };
-    openModal('手入力メニューの修正',
-      [field('品名', nameInput), field('値段（円）', priceInput),
-        h('p', { class: 'muted' }, (menu.by ? menu.by + ' さんが追加。' : '') + 'ここで直しても、すでに入っている注文の品名や値段は変わりません。')],
+    openModal('手入力メニューの名前・削除',
+      [field('品名', nameInput),
+        h('p', { class: 'muted' }, (added && added.by ? added.by + ' さんが追加。' : '') + 'ここで直しても、すでに入っている注文の品名は変わりません。')],
       [h('button', { class: 'btn btn-danger', type: 'button', onclick: remove }, '削除する'),
         h('button', { class: 'btn btn-primary', type: 'button', onclick: save }, '保存する')]);
   }

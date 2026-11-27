@@ -266,10 +266,59 @@ function createGasEnvironment(options) {
   const state = {
     activeEmail: options.activeEmail === undefined ? 'owner@example.com' : options.activeEmail,
     ownerEmail: options.ownerEmail === undefined ? 'owner@example.com' : options.ownerEmail,
-    files: {},          // ドライブの模擬ファイル { id: { mime, bytes } }
+    files: {},          // ドライブの模擬ファイル { id: { mime, bytes, name, parents, trashed } }
+    folders: {},        // ドライブの模擬フォルダ { id: { name, trashed } }
+    driveWritable: options.driveWritable !== false,   // false にすると、権限が「読み取りだけ」のときの動きをまねる
+    driveSeq: 0,
     lockDepth: 0,
     lockCount: 0,
     writesOutsideLock: 0
+  };
+
+  // ---- ドライブの模擬（写真の投稿で使う部分だけ） ----
+
+  /** 本物のIDと同じくらいの長さ（33文字）の、通し番号つきのIDを作る */
+  const newDriveId = (kind) => {
+    state.driveSeq += 1;
+    return ('MOCK_' + kind + '_' + String(state.driveSeq).padStart(4, '0') + '_' + '0'.repeat(33)).slice(0, 33);
+  };
+  /** 書き込みの権限がないとき、本物と同じようなエラーを出す */
+  const requireDriveWrite = (method) => {
+    if (!state.driveWritable) {
+      throw new Error('You do not have permission to call ' + method + '. Required permissions: https://www.googleapis.com/auth/drive');
+    }
+  };
+  const iterator = (list) => {
+    let i = 0;
+    return { hasNext: () => i < list.length, next: () => list[i++] };
+  };
+  const fileObject = (id) => {
+    const file = state.files[id];
+    return {
+      getId: () => id,
+      getName: () => file.name || '',
+      getMimeType: () => file.mime,
+      getSize: () => file.bytes.length,
+      getBlob: () => ({ getBytes: () => file.bytes }),
+      isTrashed: () => !!file.trashed,
+      setTrashed(value) { requireDriveWrite('File.setTrashed'); file.trashed = value; return this; },
+      getParents: () => iterator((file.parents || []).map(folderObject))
+    };
+  };
+  const folderObject = (id) => {
+    const folder = state.folders[id];
+    return {
+      getId: () => id,
+      getName: () => folder.name,
+      getUrl: () => 'https://drive.google.com/drive/folders/' + id,
+      isTrashed: () => !!folder.trashed,
+      createFile(blob) {
+        requireDriveWrite('Folder.createFile');
+        const fileId = newDriveId('FILE');
+        state.files[fileId] = { mime: blob.getContentType(), bytes: blob.getBytes(), name: blob.getName(), parents: [id], trashed: false };
+        return fileObject(fileId);
+      }
+    };
   };
 
   const lock = {
@@ -309,17 +358,28 @@ function createGasEnvironment(options) {
     Utilities: {
       formatDate,
       getUuid: () => crypto.randomUUID(),
-      base64Encode: (bytes) => Buffer.from(bytes).toString('base64')
+      base64Encode: (bytes) => Buffer.from(bytes).toString('base64'),
+      base64Decode: (text) => Buffer.from(text, 'base64'),
+      newBlob: (bytes, mime, name) => ({
+        getBytes: () => Buffer.from(bytes),
+        getContentType: () => mime,
+        getName: () => name
+      })
     },
     DriveApp: {
       getFileById(id) {
-        const file = state.files[id];
-        if (!file) throw new Error('ファイルが見つかりません');
-        return {
-          getMimeType: () => file.mime,
-          getSize: () => file.bytes.length,
-          getBlob: () => ({ getBytes: () => file.bytes })
-        };
+        if (!state.files[id]) throw new Error('ファイルが見つかりません');
+        return fileObject(id);
+      },
+      getFolderById(id) {
+        if (!state.folders[id]) throw new Error('フォルダが見つかりません');
+        return folderObject(id);
+      },
+      createFolder(name) {
+        requireDriveWrite('DriveApp.createFolder');
+        const id = newDriveId('FOLDER');
+        state.folders[id] = { name, trashed: false };
+        return folderObject(id);
       }
     },
     HtmlService: {
@@ -362,8 +422,10 @@ function createGasEnvironment(options) {
       assertPlain(result, name);
       return JSON.parse(JSON.stringify(result));
     },
-    /** ドライブに模擬ファイルを置く */
-    addFile(id, mime, bytes) { state.files[id] = { mime, bytes }; },
+    /** ドライブに模擬ファイルを置く（人が自分でアップロードしたファイルの想定。parents はフォルダIDの配列） */
+    addFile(id, mime, bytes, parents) { state.files[id] = { mime, bytes, name: id, parents: parents || [], trashed: false }; },
+    /** ドライブに模擬フォルダを置く */
+    addFolder(id, name) { state.folders[id] = { name: name || id, trashed: false }; },
     makePng
   };
   if (options.now) env.setNow(options.now);

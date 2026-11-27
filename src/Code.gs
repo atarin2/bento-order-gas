@@ -22,6 +22,12 @@ var UNPAID_LOOKBACK_DAYS = 31;
 /** 画面に直接表示する画像の上限（これより大きい画像はリンクで開く） */
 var MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
+/** 担当者タブに出す、値段の変更履歴の件数（新しい順） */
+var PRICE_HISTORY_ROWS = 10;
+
+/** 写真を入れるフォルダを自動で作るときの名前 */
+var PHOTO_FOLDER_NAME = '弁当注文の写真';
+
 // =====================================================================
 // Webアプリの入口
 // =====================================================================
@@ -177,7 +183,9 @@ function buildOrderView_(ctx) {
     menus: [],
     myOrders: [],
     hasFlyer: false,
-    hasWeekly: false
+    hasWeekly: false,
+    flyerCount: 0,     // チラシの枚数（1つの店に複数枚あることがある）
+    weeklyCount: 0     // 今週の献立表の枚数
   };
   var daily = readDaily_(today);
   if (!daily) return view;
@@ -186,15 +194,35 @@ function buildOrderView_(ctx) {
   view.shop = { name: daily.shop, phone: shop ? shop.phone : '' };
   view.deadline = daily.deadline;
   view.closed = Logic.isClosed(ctx.now.minutes, daily.deadline);
-  view.menus = readMenus_(daily.shop).map(function (m) {
-    return { item: m.item, price: m.price, kind: m.kind };
-  });
-  view.hasFlyer = !!(shop && shop.flyer);
-  view.hasWeekly = !!findWeekly_(daily.shop, today);
-  view.myOrders = readOrders_(today, today)
-    .filter(function (o) { return isActiveOrder_(o) && o.email === ctx.email; })
+  var todayOrders = readOrders_(today, today).filter(isActiveOrder_);
+  view.menus = buildMenuView_(readMenus_(daily.shop), daily.shop, todayOrders, readPriceLog_(), today);
+  view.flyerCount = imageLinks_(shop ? shop.flyer : '').length;
+  view.weeklyCount = imageLinks_(weeklyImageText_(daily.shop, today)).length;
+  view.hasFlyer = view.flyerCount > 0;
+  view.hasWeekly = view.weeklyCount > 0;
+  view.myOrders = todayOrders
+    .filter(function (o) { return o.email === ctx.email; })
     .map(function (o) { return { id: o.id, item: o.item, price: o.price, note: o.note }; });
   return view;
+}
+
+/**
+ * 画面に渡すメニューの一覧 → [{ item, price, kind, group, ordered, changed }]
+ *   group   : 分類（「弁当」「丼」など。メニューの見出しになる）。空欄なら付けない
+ *   ordered : 今日の注文のうち、この品・この値段のものの件数（値段を変えるときに「○件も直す」と出すため）。0件なら付けない
+ *   changed : 最近この品の値段が変えられていたら、そのお知らせ { from, to, by, label }。無ければ付けない
+ */
+function buildMenuView_(menus, shopName, todayOrders, priceLog, today) {
+  var latest = Logic.latestPriceChanges(priceLog, shopName);
+  return menus.map(function (m) {
+    var out = { item: m.item, price: m.price, kind: m.kind };
+    if (m.group) out.group = m.group;
+    var ordered = Logic.pickRepriceTargets(todayOrders, shopName, m.item, m.price).length;
+    if (ordered > 0) out.ordered = ordered;
+    var notice = Logic.priceNotice(Logic.findLatestChange(latest, m.item), m.price, today, Logic.LIMITS.priceNoticeDays);
+    if (notice) out.changed = notice;
+    return out;
+  });
 }
 
 /** 「担当者」タブ用のデータ（指定した日の集計・人別一覧など） */
@@ -214,6 +242,10 @@ function buildStaffView_(ctx, dateKey) {
 
   var summary = Logic.summarizeByItem(orders);
   var people = Logic.summarizeByPerson(orders, payments);
+
+  // 値段の変更で使う：今日の注文（過去の日を表示しているときは、別に読む）と、変更の履歴
+  var todayOrders = isToday ? orders : readOrders_(today, today).filter(isActiveOrder_);
+  var priceLog = readPriceLog_();
 
   // 過去日（きのうまで）の未払い
   var from = Logic.addDays(today, -UNPAID_LOOKBACK_DAYS);
@@ -244,7 +276,8 @@ function buildStaffView_(ctx, dateKey) {
     people: people,
     totals: Logic.totalsOfPeople(people),
     names: names,
-    menus: menus.map(function (m) { return { item: m.item, price: m.price, kind: m.kind }; }),
+    menus: buildMenuView_(menus, shopName, todayOrders, priceLog, today),
+    priceHistory: Logic.buildPriceHistory(priceLog, shopName, menus, PRICE_HISTORY_ROWS),
     customMenus: menus
       .filter(function (m) { return m.kind === KIND_CUSTOM; })
       .map(function (m) { return { item: m.item, price: m.price, by: m.by, at: m.at }; }),
@@ -475,11 +508,14 @@ function apiSubmitMyOrders(req) {
 }
 
 /**
- * チラシ・献立表の画像を返す。req.which は 'flyer'（チラシ）か 'weekly'（献立表）。
+ * チラシ・献立表の画像を1枚返す。
+ *   req.which … 'flyer'（チラシ）か 'weekly'（献立表）
+ *   req.index … 何枚目か（0始まり。省くと1枚目）。1つの店にチラシが複数枚あるときに使う
  *
  * ドライブの画像は、サーバー側で読んで base64 の文字にして画面へ渡す。
  * ドライブの直リンクを <img> に書く方法は、Webアプリの画面（別ドメインの枠の中）では
  * ログイン情報が送られず表示されないことがあるため、この方法にしている。
+ * 1枚ずつ返すのは、1回に送る量を小さくして、読めた画像から順に表示できるようにするため。
  */
 function apiImage(req) {
   req = req || {};
@@ -488,16 +524,28 @@ function apiImage(req) {
   var daily = readDaily_(today);
   if (!daily) return { kind: 'none' };
 
-  var source = '';
+  var text = '';
   if (req.which === 'weekly') {
-    var weekly = findWeekly_(daily.shop, today);
-    source = weekly ? weekly.image : '';
+    text = weeklyImageText_(daily.shop, today);
   } else {
     var shop = findShop_(readShops_(), daily.shop);
-    source = shop ? shop.flyer : '';
+    text = shop ? shop.flyer : '';
   }
-  if (!source) return { kind: 'none' };
-  return loadDriveFile_(source);
+  var links = imageLinks_(text);
+  var index = Math.floor(Number(req.index)) || 0;
+  if (index < 0 || index >= links.length) return { kind: 'none' };
+  return loadDriveFile_(links[index]);
+}
+
+/** 画像の欄に書かれた文字を、1枚ずつのリンクに分ける（空白・改行・読点で区切って、複数枚を書ける） */
+function imageLinks_(text) {
+  return Logic.splitImageLinks(text, Logic.LIMITS.maxImagesPerShop);
+}
+
+/** その店・その日に当てはまる献立表の、画像の欄の文字（無ければ空文字） */
+function weeklyImageText_(shopName, dateKey) {
+  var weekly = findWeekly_(shopName, dateKey);
+  return weekly ? weekly.image : '';
 }
 
 /** ドライブのファイルを、画面で表示できる形にして返す */
@@ -509,12 +557,17 @@ function loadDriveFile_(source) {
   var file;
   var mime;
   var size;
+  var trashed;
   try {
     file = DriveApp.getFileById(id);
     mime = String(file.getMimeType());
     size = file.getSize();
+    trashed = file.isTrashed();
   } catch (e) {
     return { kind: 'error', message: '画像ファイルを開けませんでした。URLが正しいか、アプリを設置した人がそのファイルを見られるかを確認してください。' };
+  }
+  if (trashed) {
+    return { kind: 'error', message: 'この画像は、ドライブのゴミ箱に入っています。' };
   }
   var url = 'https://drive.google.com/file/d/' + id + '/view';
   var type = Logic.classifyFile(mime, size, MAX_IMAGE_BYTES);
@@ -531,6 +584,222 @@ function loadDriveFile_(source) {
     return { kind: 'error', message: 'HEIC形式の画像は表示できません。JPGかPNGに変換して、登録し直してください。' };
   }
   return { kind: 'error', message: '表示できない形式のファイルです（JPG・PNG・PDFに対応しています）。' };
+}
+
+// =====================================================================
+// 画面から呼ばれる関数：写真の投稿
+//
+// ・写真の本体は Googleドライブの「写真フォルダ」に置き、一覧は「写真」シートで管理する。
+// ・一覧に出す小さい画像は、文字にして「写真」シートに入れておく（一覧を出すたびにドライブを読まずに済む）。
+// ・写真は、端末側で縮めて JPEG に作り直してから届く（位置情報などの付加情報も、そのときに落ちる）。
+// ・ドライブのファイルはだれとも共有しない。画面にはサーバー経由で渡すので、登録済みの人しか見られない。
+// =====================================================================
+
+/** 写真ID（例 P20261127-3f9a1c2e） */
+function newPhotoId_(dateKey) {
+  return 'P' + dateKey.replace(/-/g, '') + '-' + Utilities.getUuid().slice(0, 8);
+}
+
+/**
+ * 写真の表示用データ。今日の店について、写真のある品を、いちばん新しい写真が新しい順に並べる。
+ * → { dateKey, shop, items: [{ item, count, thumb, photos: [{ id, dateKey, label, by }] }], remaining, perDay }
+ *   thumb     : その品のいちばん新しい写真の、小さい画像
+ *   remaining : この人が今日あと何枚投稿できるか
+ */
+function buildPhotoView_(ctx) {
+  var today = ctx.now.dateKey;
+  var daily = readDaily_(today);
+  var shopName = daily ? daily.shop : '';
+  var photos = readPhotos_();
+  var index = Logic.buildPhotoIndex(photos, shopName, today, ctx.email, Logic.LIMITS.photosPerItem);
+
+  // 小さい画像は、品ごとのいちばん新しい1枚の分だけ読む
+  var rows = index.items.map(function (g) { return findPhotoById_(photos, g.photos[0].id).row; });
+  var thumbs = readPhotoThumbs_(rows);
+
+  return {
+    dateKey: today,
+    shop: shopName,
+    items: index.items.map(function (g, i) {
+      return { item: g.item, count: g.count, thumb: thumbs[rows[i]] || '', photos: g.photos };
+    }),
+    remaining: Math.max(0, Logic.LIMITS.photosPerDay - index.mineToday),
+    perDay: Logic.LIMITS.photosPerDay
+  };
+}
+
+/** 写真の一覧を読む（注文タブを開いたとき、画面から別に呼ばれる） */
+function apiPhotos(req) {
+  return buildPhotoView_(requireUser_(req || {}));
+}
+
+/**
+ * 写真を投稿する。締切の後でも投稿できる（弁当が届くのは締切の後なので）。
+ * req = { dateKey, shop, item, image, thumb }
+ *   image … 縮めた写真（「data:image/jpeg;base64,…」の形の文字）
+ *   thumb … 一覧用の小さい画像（同じ形）
+ * 投稿できるのは、今日の店の、今日のメニューか注文にある品だけ。
+ */
+function apiPhotoUpload(req) {
+  req = req || {};
+  var ctx = requireUser_(req);
+  var itemName = unwrap_(Logic.checkItemName(req.item));
+  var image = unwrap_(Logic.checkPhotoData(req.image, Logic.LIMITS.photoMaxBytes, '写真'));
+  unwrap_(Logic.checkPhotoData(req.thumb, Logic.LIMITS.thumbMaxBytes, '小さい画像'));
+
+  return withLock_(function () {
+    ctx.now = nowInfo_();
+    var today = ctx.now.dateKey;
+    if (Logic.toText(req.dateKey) !== today) {
+      throw new Error('日付が変わりました。画面を更新してください。');
+    }
+    var daily = readDaily_(today);
+    if (!daily) {
+      throw new Error('今日の店がまだ決まっていないため、写真を投稿できません。');
+    }
+    if (Logic.toText(req.shop) !== daily.shop) {
+      throw new Error('今日の店が変更されました。画面を更新してから、やり直してください。');
+    }
+    var known = !!findMenu_(readMenus_(daily.shop), itemName) || readOrders_(today, today).some(function (o) {
+      return isActiveOrder_(o) && o.item === itemName;
+    });
+    if (!known) {
+      throw new Error('「' + itemName + '」は、今日のメニューにも注文にもありません。画面を更新してから、やり直してください。');
+    }
+    var posted = Logic.buildPhotoIndex(readPhotos_(), daily.shop, today, ctx.email, 1).mineToday;
+    if (posted >= Logic.LIMITS.photosPerDay) {
+      throw new Error('写真の投稿は、1人1日' + Logic.LIMITS.photosPerDay + '枚までです。');
+    }
+
+    // ドライブに保存してから、一覧（写真シート）に1行足す
+    var id = newPhotoId_(today);
+    var file;
+    try {
+      var blob = Utilities.newBlob(Utilities.base64Decode(image.base64), 'image/jpeg', Logic.photoFileName(today, itemName, id));
+      file = getPhotoFolder_().createFile(blob);
+    } catch (e) {
+      throw new Error(driveErrorMessage_(e));
+    }
+    try {
+      appendObject_(SHEET_DEFS.photos, {
+        '写真ID': id,
+        '日付': today,
+        '店名': daily.shop,
+        '品名': itemName,
+        'ファイルID': file.getId(),
+        '投稿者メール': ctx.email,
+        '投稿者': ctx.name,
+        '投稿日時': ctx.now.stamp,
+        '状態': PHOTO_ACTIVE,
+        '小さい画像': req.thumb
+      });
+    } catch (e) {
+      // 一覧に書けなかったときは、置いたばかりのファイルも片づける
+      try { file.setTrashed(true); } catch (ignore) { /* 片づけられなくても、元のエラーを知らせる */ }
+      throw e;
+    }
+    SpreadsheetApp.flush();
+    return buildPhotoView_(ctx);
+  });
+}
+
+/** 写真1枚の本体を返す（大きく表示するとき）。req = { id } */
+function apiPhotoImage(req) {
+  req = req || {};
+  requireUser_(req);
+  var photo = findPhotoById_(readPhotos_(), Logic.toText(req.id));
+  if (!photo || !photo.active) {
+    throw new Error('この写真は見つかりませんでした（すでに消されている可能性があります）。');
+  }
+  var loaded = loadDriveFile_(photo.fileId);
+  if (loaded.kind !== 'image') {
+    throw new Error('写真を読み込めませんでした。' + (loaded.message || ''));
+  }
+  return { id: photo.id, dataUrl: loaded.dataUrl };
+}
+
+/**
+ * 写真を消す（登録済みの人ならだれでも消せる。だれが・いつ消したかを残す）。req = { id }
+ * 一覧では「削除」の状態にし、ドライブのファイルはゴミ箱に入れる。
+ */
+function apiPhotoDelete(req) {
+  req = req || {};
+  var ctx = requireUser_(req);
+  return withLock_(function () {
+    ctx.now = nowInfo_();
+    var photo = findPhotoById_(readPhotos_(), Logic.toText(req.id));
+    if (!photo || !photo.active) {
+      throw new Error('この写真は見つかりませんでした（すでに消されている可能性があります）。画面を更新してください。');
+    }
+    updateCells_(SHEET_DEFS.photos, photo.row, {
+      '状態': PHOTO_DELETED,
+      '削除者': ctx.name,
+      '削除日時': ctx.now.stamp,
+      '小さい画像': ''
+    });
+    trashPhotoFile_(photo.fileId);
+    SpreadsheetApp.flush();
+    return buildPhotoView_(ctx);
+  });
+}
+
+/**
+ * 写真を入れるドライブのフォルダを返す。
+ * 設定シートの「写真フォルダ」に書いてあればそのフォルダを使う。
+ * 空欄なら新しく作り、そのURLを設定シートに書き込む（次からはそれを使う）。
+ */
+function getPhotoFolder_() {
+  var setting = readSettings_().photoFolder;
+  if (!setting) {
+    var created = DriveApp.createFolder(PHOTO_FOLDER_NAME);
+    writeSetting_(SETTING_KEYS.photoFolder, created.getUrl());
+    return created;
+  }
+  var folder = null;
+  try {
+    var id = Logic.extractDriveFolderId(setting);
+    if (id) folder = DriveApp.getFolderById(id);
+  } catch (e) {
+    folder = null;
+  }
+  if (!folder) {
+    throw new Error('写真フォルダを開けませんでした。設定シートの「写真フォルダ」を確かめてください（空欄にすると、新しいフォルダを自動で作ります）。');
+  }
+  if (folder.isTrashed()) {
+    throw new Error('写真フォルダが、ドライブのゴミ箱に入っています。ゴミ箱から戻すか、設定シートの「写真フォルダ」を空欄にしてください。');
+  }
+  return folder;
+}
+
+/** ドライブへの保存で起きたエラーを、利用者に見せる文章にする */
+function driveErrorMessage_(error) {
+  var message = error && error.message ? String(error.message) : String(error);
+  if (message.indexOf('写真フォルダ') === 0) return message;
+  return '写真をドライブに保存できませんでした。アプリを設置した人に知らせてください。（' + message + '）';
+}
+
+/**
+ * 写真のファイルをドライブのゴミ箱に入れる（ゴミ箱からは、しばらくの間は元に戻せる）。
+ * まちがってほかのファイルを消さないように、写真フォルダの中にあるファイルだけを対象にする。
+ * ファイルが見つからないなどの失敗は無視する（一覧からは、すでに消してあるため）。
+ * ゴミ箱に入れたら true を返す。
+ */
+function trashPhotoFile_(fileId) {
+  try {
+    var folderId = Logic.extractDriveFolderId(readSettings_().photoFolder);
+    if (!folderId) return false;
+    var file = DriveApp.getFileById(fileId);
+    var parents = file.getParents();
+    while (parents.hasNext()) {
+      if (parents.next().getId() === folderId) {
+        file.setTrashed(true);
+        return true;
+      }
+    }
+  } catch (e) {
+    // 下で false を返す
+  }
+  return false;
 }
 
 // =====================================================================
@@ -734,10 +1003,77 @@ function apiSetPayment(req) {
   });
 }
 
+// =====================================================================
+// 画面から呼ばれる関数：メニューと値段
+// =====================================================================
+
 /**
- * 手入力で増えたメニュー候補の修正。
+ * メニューの値段を変える（登録済みの人ならだれでも操作できる）。
+ * だれが・いつ・いくらからいくらへ変えたかを「値段の履歴」シートに残す。
+ * 「元に戻す」も、この関数で前の値段を指定して行う。
+ *
+ * req = { shop, item, expectedPrice, newPrice, fixToday, dateKey }
+ *   expectedPrice … 画面に出ていた今の値段（ほかの人が先に変えていたら断るため）
+ *   fixToday      … true なら、今日すでに入っている同じ品・古い値段の注文も、新しい値段に直す
+ *   dateKey       … 担当者タブで表示中の日付（担当者タブから呼ぶときだけ）
+ * 過去の日の注文は、どの場合も変えない。
+ */
+function apiChangePrice(req) {
+  req = req || {};
+  var ctx = requireUser_(req);
+  var staffDateKey = req.dateKey ? unwrap_(Logic.checkDateKey(req.dateKey)) : null;
+  var shopName = Logic.toText(req.shop);
+
+  return withLock_(function () {
+    ctx.now = nowInfo_();
+    var menu = findMenu_(readMenus_(shopName), Logic.toText(req.item));
+    if (!menu) {
+      throw new Error('この品は見つかりませんでした。画面を更新してください。');
+    }
+    var newPrice = unwrap_(Logic.checkPriceChange(menu.price, req.expectedPrice, req.newPrice));
+    var fixed = changeMenuPrice_(ctx, menu, newPrice, req.fixToday === true);
+    SpreadsheetApp.flush();
+    var out = respond_(ctx, staffDateKey);
+    out.fixed = fixed;
+    return out;
+  });
+}
+
+/**
+ * メニューの値段を書き換え、履歴に1行足す。直した今日の注文の件数を返す。
+ * fixToday のとき直すのは、同じ店・同じ品名で、古い値段のままの今日の注文だけ。
+ */
+function changeMenuPrice_(ctx, menu, newPrice, fixToday) {
+  var oldPrice = menu.price;
+  updateCells_(SHEET_DEFS.menus, menu.row, { '値段': newPrice });
+
+  var fixed = 0;
+  if (fixToday) {
+    var today = ctx.now.dateKey;
+    var targets = Logic.pickRepriceTargets(readOrders_(today, today).filter(isActiveOrder_), menu.shop, menu.item, oldPrice);
+    targets.forEach(function (o) {
+      updateCells_(SHEET_DEFS.orders, o.row, { '値段': newPrice, '更新者': ctx.name, '更新日時': ctx.now.stamp });
+    });
+    fixed = targets.length;
+  }
+
+  appendObject_(SHEET_DEFS.priceLog, {
+    '日時': ctx.now.stamp,
+    '店名': menu.shop,
+    '品名': menu.item,
+    '前の値段': oldPrice,
+    '新しい値段': newPrice,
+    '変更者': ctx.name,
+    '今日の注文の修正': fixed
+  });
+  return fixed;
+}
+
+/**
+ * 手入力で増えたメニュー候補の修正（品名と値段）。
  * req = { dateKey（表示中の日付）, shop, item（今の品名）, newItem, newPrice }
- * 通常のメニューは、スプレッドシートで直接編集する。
+ * 通常のメニューの品名は、スプレッドシートで直接編集する。
+ * 値段が変わったときは、値段の履歴にも残す（すでに入っている注文は変えない）。
  */
 function apiMenuUpdate(req) {
   req = req || {};
@@ -747,13 +1083,18 @@ function apiMenuUpdate(req) {
   var newPrice = unwrap_(Logic.checkPrice(req.newPrice));
 
   return withLock_(function () {
+    ctx.now = nowInfo_();
     var menus = readMenus_(Logic.toText(req.shop));
     var menu = findCustomMenu_(menus, req.item);
     var other = findMenu_(menus, newItem);
     if (other && other.row !== menu.row) {
       throw new Error('「' + newItem + '」という品は、すでにメニューにあります。');
     }
-    updateCells_(SHEET_DEFS.menus, menu.row, { '品名': newItem, '値段': newPrice });
+    if (newItem !== menu.item) {
+      updateCells_(SHEET_DEFS.menus, menu.row, { '品名': newItem });
+      menu.item = newItem;
+    }
+    if (newPrice !== menu.price) changeMenuPrice_(ctx, menu, newPrice, false);
     SpreadsheetApp.flush();
     return respond_(ctx, dateKey);
   });

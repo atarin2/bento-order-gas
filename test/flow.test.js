@@ -48,11 +48,13 @@ const activeOrders = (env) => env.sheet('注文').rows().filter((r) => r['状態
 // 初期化
 // =====================================================================
 
-test('初期化：8枚のシートとサンプルができる。2回実行しても増えない', () => {
+const SHEET_NAMES = ['設定', '利用者', '店', 'メニュー', '献立表', '日別設定', '注文', '支払い', '値段の履歴', '写真'];
+
+test('初期化：10枚のシートとサンプルができる。2回実行しても増えない', () => {
   const env = createGasEnvironment({});
   env.context.initialize();
   const names = env.book.getSheets().map((s) => s.getName());
-  assert.deepEqual(names, ['設定', '利用者', '店', 'メニュー', '献立表', '日別設定', '注文', '支払い'], '空の「シート1」は消える');
+  assert.deepEqual(names, SHEET_NAMES, '空の「シート1」は消える');
   assert.equal(env.book.getSpreadsheetTimeZone(), 'Asia/Tokyo');
   assert.equal(env.sheet('店').rows().length, 5);
   assert.ok(env.sheet('メニュー').rows().some((r) => r['品名'] === '日替わり弁当'));
@@ -76,6 +78,40 @@ test('初期化：すでにあるデータは消さない。足りない列だ�
   env.context.setupSheets();
   assert.equal(shops.rows()[0]['店名'], '手で直した店');
   assert.deepEqual(users.cells[0], ['メール', '氏名', '登録日時', '更新日時']);
+});
+
+test('初期化：前の版で使っていたスプレッドシートにも、データを消さずに新しいシートと設定を足せる', () => {
+  const env = start();
+  openShop(env);
+  submit(env, U1, [{ item: '日替わり弁当' }]);
+  // 前の版の状態にする：新しい2枚のシートと、設定の「写真フォルダ」の行が無い
+  env.book.deleteSheet(env.sheet('値段の履歴'));
+  env.book.deleteSheet(env.sheet('写真'));
+  const settings = env.sheet('設定');
+  settings.cells = settings.cells.filter((line) => line[0] !== '写真フォルダ');
+  assert.throws(() => as(env, U1)('apiBootstrap'), /シート「値段の履歴」がありません。.*初期化/);
+
+  env.context.setupSheets();
+  assert.deepEqual(env.book.getSheets().map((s) => s.getName()), SHEET_NAMES);
+  assert.ok(settings.rows().some((r) => r['項目'] === '写真フォルダ'));
+  assert.equal(String(settings.rows().find((r) => r['項目'] === 'テストモード')['値']).toUpperCase(), 'TRUE', 'すでにある設定の値は変えない');
+  assert.equal(as(env, U1)('apiBootstrap').order.myOrders.length, 1, '注文は残っている');
+});
+
+test('初期化などの関数は、Webアプリの画面を開いたほかの人からは実行できない', () => {
+  const env = start();
+  env.sheet('利用者').cells.splice(1);   // 本番の前に、サンプルの利用者を消した想定
+  env.state.activeEmail = 'student@example.com';
+  ['initialize', 'setupSheets', 'insertSampleData', 'showTestModeStatus'].forEach((name) => {
+    assert.throws(() => env.call(name), /スプレッドシートのメニュー/, name);
+  });
+  assert.equal(env.sheet('利用者').rows().length, 0, 'サンプルの利用者が勝手に戻らない');
+  // 設置した人がメニューやエディタから実行するときは、今までどおり動く
+  env.state.activeEmail = 'owner@example.com';
+  assert.equal(env.call('showTestModeStatus'), true);
+  // メールが取れない場面（個人のGmailなど）でも、初期化は止めない
+  env.state.activeEmail = '';
+  assert.doesNotThrow(() => env.context.initialize());
 });
 
 // =====================================================================
@@ -382,6 +418,34 @@ test('代理入力：端末を使わない人の分を、氏名を指定して�
   assert.throws(() => as(env, U1)('apiStaffAddOrder', { dateKey: 'きょう', personName: '見本 四郎', item: { item: 'お茶' } }), /日付が正しくありません/);
 });
 
+test('メニューの分類：書いてあれば画面に渡す。空欄なら付けない。前の版のシートにも列を足せる', () => {
+  const env = start();
+  openShop(env);
+  const menuSheet = env.sheet('メニュー');
+  // 手で分類を書く（あおぞら弁当の1行目と5行目）
+  menuSheet.put(2, '分類', '弁当');
+  menuSheet.put(6, '分類', '　飲み物 ');
+  let menus = as(env, U1)('apiBootstrap').order.menus;
+  assert.deepEqual(menus[0], { item: '日替わり弁当', price: 500, kind: '通常', group: '弁当' });
+  assert.deepEqual(menus[1], { item: 'からあげ弁当', price: 550, kind: '通常' }, '空欄なら付けない');
+  assert.equal(menus[4].group, '飲み物', '前後の空白は取る');
+  assert.equal(as(env, U1)('apiStaffView', { dateKey: TODAY }).staff.menus[0].group, '弁当');
+
+  // 「その他」から増えた品には分類が付かない
+  submit(env, U1, [{ other: true, item: 'コロッケ', price: 80 }]);
+  menus = as(env, U1)('apiBootstrap').order.menus;
+  assert.deepEqual(menus[menus.length - 1], { item: 'コロッケ', price: 80, kind: '手入力', ordered: 1 });
+
+  // 前の版のシート（「分類」の列が無い）：分かるエラーを出し、メニューから列を足せば動く
+  const col = menuSheet.cells[0].indexOf('分類');
+  menuSheet.cells.forEach((line) => line.splice(col, 1));
+  assert.throws(() => as(env, U1)('apiBootstrap'), /シート「メニュー」に列「分類」がありません。.*不足しているシート・列を作る/);
+  env.context.setupSheets();
+  assert.equal(menuSheet.cells[0][menuSheet.cells[0].length - 1], '分類', '右端に足される');
+  assert.equal(as(env, U1)('apiBootstrap').order.menus[0].group, undefined);
+  assert.equal(as(env, U1)('apiBootstrap').order.myOrders.length, 1, '注文は残っている');
+});
+
 test('手入力メニューの修正と削除：通常のメニューは対象外', () => {
   const env = start();
   openShop(env);
@@ -396,6 +460,13 @@ test('手入力メニューの修正と削除：通常のメニューは対象�
   assert.throws(() => as(env, U2)('apiMenuUpdate', { dateKey: TODAY, shop: SHOP, item: 'お茶', newItem: 'お茶', newPrice: 1 }), /スプレッドシートの「メニュー」シートで直接編集/);
   assert.throws(() => as(env, U2)('apiMenuDelete', { dateKey: TODAY, shop: SHOP, item: 'お茶' }), /直接編集/);
   assert.throws(() => as(env, U2)('apiMenuDelete', { dateKey: TODAY, shop: SHOP, item: 'ないもの' }), /見つかりませんでした/);
+
+  // 値段を変えたときは、値段の履歴にも残る（品名だけの変更では残らない）
+  assert.deepEqual(env.sheet('値段の履歴').rows().map((r) => [r['品名'], r['前の値段'], r['新しい値段'], r['変更者'], r['今日の注文の修正']]),
+    [['コロッケ', 80, 90, '見本 花子', 0]]);
+  as(env, U2)('apiMenuUpdate', { dateKey: TODAY, shop: SHOP, item: 'コロッケ', newItem: 'コロッケ（大）', newPrice: 90 });
+  as(env, U2)('apiMenuUpdate', { dateKey: TODAY, shop: SHOP, item: 'コロッケ（大）', newItem: 'コロッケ', newPrice: 90 });
+  assert.equal(env.sheet('値段の履歴').rows().length, 1);
 
   const before = env.sheet('メニュー').rows().length;
   res = as(env, U2)('apiMenuDelete', { dateKey: TODAY, shop: SHOP, item: 'コロッケ' });
@@ -513,6 +584,372 @@ test('画像：ドライブの画像はデータとして返す。PDFはリン�
 
   env.sheet('献立表').putRow({ '店名': SHOP, '開始日': '2026/11/23', '終了日': '2026/11/27', '画像': 'FILE_PNG_0000000000000000000' });
   assert.equal(image('weekly').kind, 'image');
+});
+
+test('画像：1つの店にチラシが複数枚あるときは、空白・改行・読点で区切って並べ、1枚ずつ読む', () => {
+  const env = start();
+  const page = (n) => env.makePng(4, 4, () => [n * 40, 100, 50]);
+  ['1', '2', '3'].forEach((n) => env.addFile('FILE_PAGE' + n + '_00000000000000000', 'image/png', page(Number(n))));
+  env.addFile('FILE_PDF_0000000000000000000', 'application/pdf', Buffer.from('%PDF'));
+  const image = (which, index) => as(env, U1)('apiImage', index === undefined ? { which } : { which, index });
+  openShop(env);
+
+  const shops = env.sheet('店');
+  // 1枚だけ（今までどおり）
+  shops.put(2, 'チラシ画像', 'FILE_PAGE1_00000000000000000');
+  let view = as(env, U1)('apiBootstrap').order;
+  assert.deepEqual([view.hasFlyer, view.flyerCount], [true, 1]);
+  assert.equal(image('flyer').dataUrl, 'data:image/png;base64,' + page(1).toString('base64'), '枚数を指定しなければ1枚目');
+  assert.deepEqual(image('flyer', 1), { kind: 'none' });
+
+  // 3枚：共有リンク・改行・全角の空白・読点が混ざっていてもよい。PDFが混ざっていれば、その1枚だけリンクになる
+  shops.put(2, 'チラシ画像',
+    'https://drive.google.com/file/d/FILE_PAGE1_00000000000000000/view?usp=sharing\nFILE_PAGE2_00000000000000000　FILE_PDF_0000000000000000000、FILE_PAGE3_00000000000000000');
+  view = as(env, U1)('apiBootstrap').order;
+  assert.deepEqual([view.hasFlyer, view.flyerCount], [true, 4]);
+  assert.equal(image('flyer', 0).dataUrl, 'data:image/png;base64,' + page(1).toString('base64'));
+  assert.equal(image('flyer', 1).dataUrl, 'data:image/png;base64,' + page(2).toString('base64'));
+  assert.equal(image('flyer', 2).kind, 'pdf');
+  assert.equal(image('flyer', 3).dataUrl, 'data:image/png;base64,' + page(3).toString('base64'));
+  assert.deepEqual(image('flyer', 4), { kind: 'none' }, '範囲の外');
+  assert.deepEqual(image('flyer', -1), { kind: 'none' });
+  assert.equal(image('flyer', 'abc').dataUrl, image('flyer', 0).dataUrl, '読めない番号は1枚目として扱う');
+
+  // 1枚がまちがっていても、ほかの画像は表示できる
+  shops.put(2, 'チラシ画像', 'チラシ.jpg FILE_PAGE2_00000000000000000');
+  assert.match(image('flyer', 0).message, /URLを読み取れませんでした/);
+  assert.equal(image('flyer', 1).kind, 'image');
+
+  // 枚数の上限（6枚まで）
+  shops.put(2, 'チラシ画像', new Array(8).fill('FILE_PAGE1_00000000000000000').join(' '));
+  assert.equal(as(env, U1)('apiBootstrap').order.flyerCount, 6);
+  assert.deepEqual(image('flyer', 6), { kind: 'none' });
+
+  // 献立表も、同じように複数枚を並べられる
+  env.sheet('献立表').putRow({ '店名': SHOP, '開始日': '2026/11/23', '終了日': '', '画像': 'FILE_PAGE1_00000000000000000\nFILE_PAGE2_00000000000000000' });
+  view = as(env, U1)('apiBootstrap').order;
+  assert.deepEqual([view.hasWeekly, view.weeklyCount], [true, 2]);
+  assert.equal(image('weekly', 1).dataUrl, 'data:image/png;base64,' + page(2).toString('base64'));
+});
+
+// =====================================================================
+// 値段の変更
+// =====================================================================
+
+[false, true].forEach((autoConvert) => {
+  const label = autoConvert ? '（自動変換あり）' : '（自動変換なし）';
+
+  test('値段の変更：すぐ反映されて履歴が残る。直すのは今日の古い値段の注文だけ。元に戻せる ' + label, () => {
+    const env = start({ autoConvert });
+    const YESTERDAY = '2026-11-26';
+    const dailyPrices = (name, dateKey) => as(env, U1)('apiStaffView', { dateKey }).staff.people
+      .filter((p) => p.name === name)
+      .map((p) => p.items.filter((i) => i.item === '日替わり弁当').map((i) => i.price))[0];
+    const person = (res, name) => res.staff.people.find((p) => p.name === name);
+
+    // きのうの注文（値段を変えても、これは変わってはいけない）
+    env.setNow(YESTERDAY + 'T08:30:00+09:00');
+    openShop(env);
+    as(env, U1)('apiSubmitMyOrders', { dateKey: YESTERDAY, shop: SHOP, items: [{ item: '日替わり弁当' }] });
+
+    // 今日の注文
+    env.setNow('08:30');
+    openShop(env);
+    submit(env, U1, [{ item: '日替わり弁当' }, { item: 'お茶' }]);
+    submit(env, U2, [{ item: '日替わり弁当', note: 'ご飯大盛り' }]);
+    submit(env, U3, [{ item: '日替わり弁当' }]);
+    // 次郎の分は、担当者が1件だけ金額を直してある
+    let staff = as(env, U1)('apiStaffView', { dateKey: TODAY }).staff;
+    const jiroItem = staff.people.find((p) => p.name === '見本 次郎').items[0];
+    as(env, U1)('apiStaffUpdateOrder', { dateKey: TODAY, id: jiroItem.id, item: '日替わり弁当', price: 480, note: '' });
+    // 一郎は支払い済み（合計 620円）
+    as(env, U1)('apiSetPayment', { dateKey: TODAY, key: 'e:' + U1, received: 1000, paid: true });
+
+    // 画面には「今日この値段で入っている注文」の件数が出る（値段を変える画面で使う）
+    assert.deepEqual(as(env, U2)('apiBootstrap').order.menus[0], { item: '日替わり弁当', price: 500, kind: '通常', ordered: 2 });
+
+    // --- 値段を変える（締切後でも、だれでもできる）---
+    env.setNow('12:10');
+    let res = as(env, U2)('apiChangePrice', { shop: SHOP, item: '日替わり弁当', expectedPrice: 500, newPrice: '５５０', fixToday: true, dateKey: TODAY });
+    assert.equal(res.fixed, 2);
+    assert.deepEqual(res.order.menus[0], {
+      item: '日替わり弁当', price: 550, kind: '通常', ordered: 2,
+      changed: { from: 500, to: 550, by: '見本 花子', label: '11/27(金)' }
+    });
+    assert.deepEqual(dailyPrices('見本 一郎', TODAY), [550]);
+    assert.deepEqual(dailyPrices('見本 花子', TODAY), [550]);
+    assert.deepEqual(dailyPrices('見本 次郎', TODAY), [480], '1件ずつ金額を直してあった注文は変えない');
+    assert.deepEqual(dailyPrices('見本 一郎', YESTERDAY), [500], '過去の日の注文は変えない');
+    assert.equal(person(res, '見本 一郎').status, 'review', '支払い済みだった人は「要確認」になる');
+    assert.equal(person(res, '見本 一郎').total, 670);
+    const fixedRow = env.sheet('注文').rows().find((r) => r['氏名'] === '見本 花子');
+    assert.equal(fixedRow['更新者'], '見本 花子', '注文の行にも、だれが直したかが残る');
+
+    // 履歴：だれが・いつ・いくらからいくらへ
+    assert.deepEqual(env.sheet('値段の履歴').rows(), [{
+      '日時': '2026-11-27 12:10:00', '店名': SHOP, '品名': '日替わり弁当',
+      '前の値段': 500, '新しい値段': 550, '変更者': '見本 花子', '今日の注文の修正': 2
+    }]);
+    assert.deepEqual(res.staff.priceHistory, [
+      { at: '2026-11-27 12:10:00', item: '日替わり弁当', from: 500, to: 550, by: '見本 花子', fixed: 2, canUndo: true }
+    ]);
+
+    // --- 断る場合：どれも何も書き込まない ---
+    const change = (email, req) => as(env, email)('apiChangePrice', Object.assign({ shop: SHOP, item: '日替わり弁当' }, req));
+    assert.throws(() => change(U3, { expectedPrice: 500, newPrice: 600 }), /ほかの人がすでに変更しています（今は550円）/, '古い画面からの変更');
+    assert.throws(() => change(U3, { expectedPrice: 550, newPrice: 550 }), /今の値段（550円）と同じ/);
+    assert.throws(() => change(U3, { expectedPrice: 550, newPrice: 'たかい' }), /値段は数字で/);
+    assert.throws(() => change(U3, { expectedPrice: 550, newPrice: 0 }), /範囲/);
+    assert.throws(() => change(U3, { item: 'ないもの', expectedPrice: 550, newPrice: 600 }), /見つかりませんでした/);
+    assert.throws(() => change(U3, { shop: SHOP2, item: 'お茶', expectedPrice: 120, newPrice: 130 }), /見つかりませんでした/, 'ほかの店には無い品');
+    assert.throws(() => change(U4, { expectedPrice: 550, newPrice: 600 }), /氏名の登録が必要/);
+    assert.equal(env.sheet('値段の履歴').rows().length, 1);
+    assert.equal(as(env, U1)('apiBootstrap').order.menus[0].price, 550);
+
+    // --- 今日の注文は直さない、という選び方もできる ---
+    res = change(U3, { item: 'お茶', expectedPrice: 120, newPrice: 130, fixToday: false });
+    assert.equal(res.fixed, 0);
+    assert.equal(res.staff, undefined, '担当者タブの日付を渡さなければ、注文タブの分だけ返る');
+    const tea = res.order.menus.find((m) => m.item === 'お茶');
+    assert.deepEqual(tea, { item: 'お茶', price: 130, kind: '通常', changed: { from: 120, to: 130, by: '見本 次郎', label: '11/27(金)' } });
+    assert.equal(as(env, U1)('apiBootstrap').order.myOrders.find((o) => o.item === 'お茶').price, 120, '入っている注文は120円のまま');
+
+    // --- 元に戻す（前の値段を指定して、同じ操作をする）---
+    res = change(U1, { expectedPrice: 550, newPrice: 500, fixToday: true, dateKey: TODAY });
+    assert.equal(res.fixed, 2);
+    assert.deepEqual(dailyPrices('見本 一郎', TODAY), [500]);
+    assert.deepEqual(dailyPrices('見本 次郎', TODAY), [480]);
+    assert.equal(person(res, '見本 一郎').status, 'paid', '合計が支払い済みにしたときと同じに戻れば「要確認」も消える');
+    assert.deepEqual(res.staff.priceHistory.map((h) => [h.item, h.from, h.to, h.by, h.canUndo]), [
+      ['日替わり弁当', 550, 500, '見本 一郎', true],
+      ['お茶', 120, 130, '見本 次郎', true],
+      ['日替わり弁当', 500, 550, '見本 花子', false]   // その品のいちばん新しい変更だけ、元に戻せる
+    ]);
+
+    // --- スプレッドシートで直接値段を書き換えたら、お知らせと「元に戻す」は出さない ---
+    const menuSheet = env.sheet('メニュー');
+    const teaRow = menuSheet.rows().findIndex((r) => r['店名'] === SHOP && r['品名'] === 'お茶') + 2;
+    menuSheet.put(teaRow, '値段', 140);
+    staff = as(env, U1)('apiStaffView', { dateKey: TODAY }).staff;
+    assert.equal(staff.menus.find((m) => m.item === 'お茶').changed, undefined);
+    assert.equal(staff.priceHistory.find((h) => h.item === 'お茶').canUndo, false);
+    menuSheet.put(teaRow, '値段', 130);
+
+    // --- お知らせは7日間だけ出す ---
+    const teaNotice = (iso) => {
+      env.setNow(iso);
+      openShop(env);
+      return as(env, U1)('apiBootstrap').order.menus.find((m) => m.item === 'お茶').changed;
+    };
+    assert.ok(teaNotice('2026-12-03T08:00:00+09:00'), '7日目までは出る');
+    assert.equal(teaNotice('2026-12-04T08:00:00+09:00'), undefined, '8日目からは出ない');
+    // 過去の日を表示しているときも、メニューの「今日の件数」は今日の注文から数える
+    assert.equal(as(env, U1)('apiStaffView', { dateKey: TODAY }).staff.menus[0].ordered, undefined);
+
+    assert.equal(env.state.lockDepth, 0);
+  });
+});
+
+// =====================================================================
+// 写真の投稿
+// =====================================================================
+
+/** JPEG の先頭（FF D8 FF）で始まる、指定した大きさのデータ。本物の写真の代わりに使う */
+function jpeg(bytes, fill) {
+  const data = Buffer.alloc(bytes, fill || 7);
+  data[0] = 0xff; data[1] = 0xd8; data[2] = 0xff; data[3] = 0xe0;
+  return 'data:image/jpeg;base64,' + data.toString('base64');
+}
+const PHOTO = jpeg(5000, 1);
+const THUMB = jpeg(800, 2);
+
+/** 写真を投稿する（指定しなかった項目は、ふつうの値を使う） */
+function upload(env, email, req) {
+  return as(env, email)('apiPhotoUpload', Object.assign({ dateKey: TODAY, shop: SHOP, item: '日替わり弁当', image: PHOTO, thumb: THUMB }, req));
+}
+
+[false, true].forEach((autoConvert) => {
+  const label = autoConvert ? '（自動変換あり）' : '（自動変換なし）';
+
+  test('写真：投稿 → 一覧 → 大きい画像 → 削除 ' + label, () => {
+    const env = start({ autoConvert });
+
+    // --- 店が決まる前は投稿できない ---
+    assert.deepEqual(as(env, U1)('apiPhotos'), { dateKey: TODAY, shop: '', items: [], remaining: 5, perDay: 5 });
+    assert.throws(() => upload(env, U1), /今日の店がまだ決まっていない/);
+    openShop(env);
+    assert.deepEqual(as(env, U1)('apiPhotos').items, []);
+
+    // --- 投稿（締切の後でもできる）---
+    env.setNow('12:30');
+    let view = upload(env, U1);
+    assert.equal(view.items.length, 1);
+    const first = view.items[0].photos[0];
+    assert.match(first.id, /^P20261127-[0-9a-f]{8}$/);
+    assert.deepEqual(view.items[0], {
+      item: '日替わり弁当', count: 1, thumb: THUMB,
+      photos: [{ id: first.id, dateKey: TODAY, label: '今日', by: '見本 一郎' }]
+    });
+    assert.equal(view.remaining, 4);
+
+    // ドライブ：フォルダが自動で1つ作られ、設定シートに書き込まれる。写真はその中に入る
+    const folderIds = Object.keys(env.state.folders);
+    assert.equal(folderIds.length, 1);
+    assert.equal(env.state.folders[folderIds[0]].name, '弁当注文の写真');
+    assert.equal(env.sheet('設定').rows().find((r) => r['項目'] === '写真フォルダ')['値'], 'https://drive.google.com/drive/folders/' + folderIds[0]);
+    const row = env.sheet('写真').rows()[0];
+    const file = env.state.files[row['ファイルID']];
+    assert.deepEqual(file.parents, folderIds);
+    assert.equal(file.mime, 'image/jpeg');
+    assert.equal(file.name, '2026-11-27_日替わり弁当_' + first.id.slice(-8) + '.jpg');
+    assert.ok(Buffer.from(file.bytes).equals(Buffer.from(PHOTO.split(',')[1], 'base64')), '届いた写真がそのまま保存される');
+    assert.deepEqual(
+      [row['写真ID'], row['店名'], row['品名'], row['投稿者メール'], row['投稿者'], row['投稿日時'], row['状態'], row['小さい画像']],
+      [first.id, SHOP, '日替わり弁当', U1, '見本 一郎', '2026-11-27 12:30:00', '公開', THUMB]);
+
+    // --- 2枚目・3枚目（別の人）。フォルダは増えない。品は、新しい写真がある順 ---
+    upload(env, U2, { item: 'お茶' });
+    view = upload(env, U2);
+    assert.equal(Object.keys(env.state.folders).length, 1);
+    assert.deepEqual(view.items.map((g) => [g.item, g.count, g.photos.map((p) => p.by)]), [
+      ['日替わり弁当', 2, ['見本 花子', '見本 一郎']],
+      ['お茶', 1, ['見本 花子']]
+    ]);
+    assert.equal(view.remaining, 3, '花子はあと3枚');
+    assert.equal(as(env, U1)('apiPhotos').remaining, 4, '一郎はあと4枚');
+
+    // --- 大きい画像は、押したときに1枚ずつ読む ---
+    assert.deepEqual(as(env, U3)('apiPhotoImage', { id: first.id }), { id: first.id, dataUrl: PHOTO });
+    assert.throws(() => as(env, U3)('apiPhotoImage', { id: 'P20261127-nothing0' }), /見つかりませんでした/);
+
+    // --- 削除（だれでも消せる。だれが・いつ消したかが残る。ファイルはゴミ箱へ）---
+    env.setNow('12:45');
+    view = as(env, U3)('apiPhotoDelete', { id: first.id });
+    assert.deepEqual(view.items.map((g) => [g.item, g.count]), [['日替わり弁当', 1], ['お茶', 1]]);
+    const deleted = env.sheet('写真').rows()[0];
+    assert.deepEqual([deleted['状態'], deleted['削除者'], deleted['削除日時'], deleted['小さい画像']], ['削除', '見本 次郎', '2026-11-27 12:45:00', '']);
+    assert.equal(env.sheet('写真').rows().length, 3, '行は残す');
+    assert.equal(file.trashed, true);
+    assert.equal(Object.values(env.state.files).filter((f) => f.trashed).length, 1, 'ほかの写真は消えない');
+    assert.throws(() => as(env, U3)('apiPhotoImage', { id: first.id }), /見つかりませんでした/);
+    assert.throws(() => as(env, U3)('apiPhotoDelete', { id: first.id }), /見つかりませんでした/);
+    assert.equal(as(env, U1)('apiPhotos').remaining, 5, '消した写真は、1日の枚数に数えない');
+
+    // --- 翌日：同じ店なら、きのうの写真が日付つきで出る。ほかの店の日には出ない ---
+    env.setNow('2026-11-28T08:00:00+09:00');
+    assert.equal(as(env, U1)('apiPhotos').shop, '', '店が決まるまでは出さない');
+    openShop(env);
+    view = as(env, U1)('apiPhotos');
+    assert.deepEqual(view.items.map((g) => [g.item, g.photos[0].label, g.thumb]), [
+      ['日替わり弁当', '11/27(金)', THUMB], ['お茶', '11/27(金)', THUMB]
+    ]);
+    assert.equal(view.remaining, 5);
+    openShop(env, SHOP2);
+    assert.deepEqual(as(env, U1)('apiPhotos').items, []);
+
+    assert.equal(env.state.lockDepth, 0);
+  });
+});
+
+test('写真：受け付けない場合（未登録・形式・大きさ・品・日付・店・1日の枚数）', () => {
+  const env = start();
+  openShop(env);
+
+  // 未登録の人は、投稿も閲覧も削除もできない
+  assert.throws(() => upload(env, U4), /氏名の登録が必要/);
+  assert.throws(() => as(env, U4)('apiPhotos'), /氏名の登録が必要/);
+  assert.throws(() => as(env, U4)('apiPhotoImage', { id: 'x' }), /氏名の登録が必要/);
+  assert.throws(() => as(env, U4)('apiPhotoDelete', { id: 'x' }), /氏名の登録が必要/);
+
+  // 形式と大きさ
+  const png = 'data:image/png;base64,' + env.makePng(2, 2, () => [1, 2, 3]).toString('base64');
+  assert.throws(() => upload(env, U1, { image: png }), /写真のデータが届きませんでした/);
+  assert.throws(() => upload(env, U1, { image: undefined }), /写真のデータが届きませんでした/);
+  assert.throws(() => upload(env, U1, { image: jpeg(1500001) }), /写真が大きすぎます/);
+  assert.throws(() => upload(env, U1, { thumb: jpeg(30001) }), /小さい画像が大きすぎます/);
+  assert.throws(() => upload(env, U1, { thumb: '' }), /小さい画像のデータが届きませんでした/);
+  assert.ok(jpeg(30000).length < 50000, '上限いっぱいの小さい画像も、1つのセル（5万文字まで）に入る');
+
+  // 品・日付・店
+  assert.throws(() => upload(env, U1, { item: 'メニューにない品' }), /今日のメニューにも注文にもありません/);
+  assert.throws(() => upload(env, U1, { item: '' }), /品名を入力/);
+  assert.throws(() => upload(env, U1, { dateKey: '2026-11-26' }), /日付が変わりました/);
+  assert.throws(() => upload(env, U1, { shop: SHOP2 }), /今日の店が変更されました/);
+
+  assert.equal(Object.keys(env.state.files).length, 0, 'どの場合も、ドライブには何も置かない');
+  assert.equal(Object.keys(env.state.folders).length, 0);
+  assert.equal(env.sheet('写真').rows().length, 0);
+
+  // メニューに無くても、今日の注文にある品（担当者が品名を直した注文など）には付けられる
+  const res = submit(env, U2, [{ item: 'のり弁当' }]);
+  as(env, U2)('apiStaffUpdateOrder', { dateKey: TODAY, id: res.order.myOrders[0].id, item: 'のり弁当（特盛）', price: 520, note: '' });
+  assert.equal(upload(env, U2, { item: 'のり弁当（特盛）' }).items[0].item, 'のり弁当（特盛）');
+
+  // 上限いっぱいの大きさは受け付ける
+  assert.equal(upload(env, U2, { image: jpeg(1500000), thumb: jpeg(30000) }).remaining, 3);
+
+  // 1人1日5枚まで
+  for (let i = 0; i < 5; i++) upload(env, U1);
+  assert.equal(as(env, U1)('apiPhotos').remaining, 0);
+  assert.throws(() => upload(env, U1), /1人1日5枚まで/);
+  assert.equal(upload(env, U3).remaining, 4, 'ほかの人は投稿できる');
+  assert.equal(env.sheet('写真').rows().length, 8);
+  assert.equal(Object.keys(env.state.files).length, 8);
+});
+
+test('写真：フォルダの指定、ドライブのエラー、ほかのファイルを消さない歯止め', () => {
+  const env = start();
+  openShop(env);
+  const MY_FOLDER = 'MY_FOLDER_ID_000000000000';
+
+  // 設定シートでフォルダを指定してあれば、そこに入れる（新しいフォルダは作らない）
+  env.addFolder(MY_FOLDER, '自分で作ったフォルダ');
+  setSetting(env, '写真フォルダ', 'https://drive.google.com/drive/folders/' + MY_FOLDER + '?usp=sharing');
+  let view = upload(env, U1);
+  const id = view.items[0].photos[0].id;
+  const fileId = env.sheet('写真').rows()[0]['ファイルID'];
+  assert.deepEqual(env.state.files[fileId].parents, [MY_FOLDER]);
+  assert.deepEqual(Object.keys(env.state.folders), [MY_FOLDER]);
+
+  // フォルダの指定がまちがっている・ゴミ箱に入っている
+  setSetting(env, '写真フォルダ', 'ここに入れる');
+  assert.throws(() => upload(env, U1), /^Error: 写真フォルダを開けませんでした/);
+  setSetting(env, '写真フォルダ', 'NO_SUCH_FOLDER_00000000000');
+  assert.throws(() => upload(env, U1), /^Error: 写真フォルダを開けませんでした/);
+  setSetting(env, '写真フォルダ', MY_FOLDER);
+  env.state.folders[MY_FOLDER].trashed = true;
+  assert.throws(() => upload(env, U1), /^Error: 写真フォルダが、ドライブのゴミ箱に入っています/);
+  env.state.folders[MY_FOLDER].trashed = false;
+
+  // 権限が「読み取りだけ」のまま（appsscript.json を貼り替えていない）のとき：分かるエラーを出し、一覧には足さない
+  env.state.driveWritable = false;
+  assert.throws(() => upload(env, U1), /写真をドライブに保存できませんでした。アプリを設置した人に知らせてください。（You do not have permission/);
+  env.state.driveWritable = true;
+  assert.equal(env.sheet('写真').rows().length, 1);
+  assert.equal(Object.keys(env.state.files).length, 1);
+
+  // ドライブで直接ゴミ箱に入れられた写真は、開けない
+  env.state.files[fileId].trashed = true;
+  assert.throws(() => as(env, U2)('apiPhotoImage', { id }), /ゴミ箱に入っています/);
+  env.state.files[fileId].trashed = false;
+
+  // 歯止め：一覧のファイルIDが、写真フォルダの外のファイルを指していても、そのファイルは消さない
+  const OWN_FILE = 'TEACHERS_OWN_FILE_000000000000';
+  env.addFile(OWN_FILE, 'image/jpeg', Buffer.from('大事なファイル'));
+  env.sheet('写真').put(2, 'ファイルID', OWN_FILE);
+  view = as(env, U2)('apiPhotoDelete', { id });
+  assert.deepEqual(view.items, []);
+  assert.equal(env.state.files[OWN_FILE].trashed, false);
+  assert.equal(env.sheet('写真').rows()[0]['状態'], '削除', '一覧からは消える');
+
+  // 列を並べ替えても動く。手で書き換えられた「小さい画像」は、画像の形でなければ出さない
+  view = upload(env, U1, { item: 'お茶' });
+  env.sheet('写真').swapColumns('写真ID', '小さい画像');
+  env.sheet('写真').swapColumns('品名', '状態');
+  assert.deepEqual(as(env, U1)('apiPhotos').items.map((g) => [g.item, g.thumb]), [['お茶', THUMB]]);
+  assert.equal(as(env, U1)('apiPhotoImage', { id: view.items[0].photos[0].id }).dataUrl, PHOTO);
+  env.sheet('写真').put(3, '小さい画像', 'javascript:alert(1)');
+  assert.deepEqual(as(env, U1)('apiPhotos').items.map((g) => [g.item, g.thumb]), [['お茶', '']]);
 });
 
 test('その他の設定：フィードバックURLは https のものだけ画面に渡す', () => {

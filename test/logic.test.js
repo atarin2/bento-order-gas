@@ -237,3 +237,155 @@ test('その他：真偽・URL・合言葉', () => {
   assert.equal(Logic.personKey('A@Example.com', 'x'), 'e:a@example.com');
   assert.equal(Logic.personKey('', ' 見本 '), 'n:見本');
 });
+
+test('画像：複数枚のリンクを1枚ずつに分ける', () => {
+  assert.deepEqual(Logic.splitImageLinks('', 6), []);
+  assert.deepEqual(Logic.splitImageLinks(null, 6), []);
+  assert.deepEqual(Logic.splitImageLinks('  AAA  ', 6), ['AAA']);
+  assert.deepEqual(Logic.splitImageLinks('AAA BBB', 6), ['AAA', 'BBB']);
+  assert.deepEqual(Logic.splitImageLinks('AAA\nBBB\r\n\r\nCCC', 6), ['AAA', 'BBB', 'CCC'], '改行（空の行があってもよい）');
+  assert.deepEqual(Logic.splitImageLinks('AAA,BBB、CCC，DDD　EEE', 6), ['AAA', 'BBB', 'CCC', 'DDD', 'EEE'], '読点・全角の空白');
+  assert.deepEqual(Logic.splitImageLinks('A B C D E F G H', 6), ['A', 'B', 'C', 'D', 'E', 'F'], '上限まで');
+  const link = 'https://drive.google.com/file/d/FILE_ID_00000000000000000/view?usp=sharing';
+  assert.deepEqual(Logic.splitImageLinks(link + '\n' + link, 6).map(Logic.extractDriveFileId),
+    ['FILE_ID_00000000000000000', 'FILE_ID_00000000000000000'], '共有リンクは途中で切れない');
+});
+
+// =====================================================================
+// 値段の変更
+// =====================================================================
+
+test('値段の変更：変えてよいかの判定', () => {
+  assert.deepEqual(Logic.checkPriceChange(500, 500, '５５０'), { ok: true, value: 550 });
+  assert.deepEqual(Logic.checkPriceChange(500, '500', 480), { ok: true, value: 480 });
+  assert.match(Logic.checkPriceChange(550, 500, 600).message, /ほかの人がすでに変更しています（今は550円）/);
+  assert.match(Logic.checkPriceChange(550, undefined, 600).message, /ほかの人がすでに変更/, '画面の値段が届かないときも断る');
+  assert.match(Logic.checkPriceChange(500, 500, 500).message, /今の値段（500円）と同じ/);
+  assert.match(Logic.checkPriceChange(500, 500, 'abc').message, /値段は数字で/);
+  assert.match(Logic.checkPriceChange(500, 500, 0).message, /範囲/);
+  assert.match(Logic.checkPriceChange(500, 500, 100001).message, /範囲/);
+});
+
+test('値段の変更：直す注文は、同じ店・同じ品名・古い値段のものだけ', () => {
+  const orders = [
+    { id: 'a', shop: 'A店', item: '日替わり弁当', price: 500 },
+    { id: 'b', shop: 'A店', item: '日替わり弁当', price: 480 },   // 1件だけ金額を直してある
+    { id: 'c', shop: 'A店', item: 'お茶', price: 500 },
+    { id: 'd', shop: 'B店', item: '日替わり弁当', price: 500 },
+    { id: 'e', shop: 'A店', item: '日替わり弁当', price: 500 }
+  ];
+  assert.deepEqual(Logic.pickRepriceTargets(orders, 'A店', '日替わり弁当', 500).map((o) => o.id), ['a', 'e']);
+  assert.deepEqual(Logic.pickRepriceTargets(orders, 'A店', '日替わり弁当', 550), []);
+});
+
+test('値段の変更：お知らせと履歴', () => {
+  const log = [
+    { at: '2026-11-20 12:00:00', shop: 'A店', item: '日替わり弁当', from: 480, to: 500, by: '一郎', fixed: 0 },
+    { at: '2026-11-27 12:10:00', shop: 'A店', item: '日替わり弁当', from: 500, to: 550, by: '花子', fixed: 2 },
+    { at: '2026-11-27 12:11:00', shop: 'B店', item: '日替わり弁当', from: 520, to: 530, by: '次郎', fixed: 0 },
+    { at: '2026-11-27 12:12:00', shop: 'A店', item: 'お茶', from: 120, to: 130, by: '次郎', fixed: 0 }
+  ];
+  const latest = Logic.latestPriceChanges(log, 'A店');
+  assert.deepEqual(latest.map((x) => [x.item, x.entry.to]), [['日替わり弁当', 550], ['お茶', 130]]);
+  const daily = Logic.findLatestChange(latest, '日替わり弁当');
+  assert.equal(Logic.findLatestChange(latest, 'のり弁当'), null);
+
+  // お知らせ：7日以内で、今の値段が変更後のままのときだけ
+  assert.deepEqual(Logic.priceNotice(daily, 550, '2026-11-27', 7), { from: 500, to: 550, by: '花子', label: '11/27(金)' });
+  assert.ok(Logic.priceNotice(daily, 550, '2026-12-03', 7), '7日目');
+  assert.equal(Logic.priceNotice(daily, 550, '2026-12-04', 7), null, '8日目');
+  assert.equal(Logic.priceNotice(daily, 560, '2026-11-27', 7), null, 'その後、シートで書き換えられた');
+  assert.equal(Logic.priceNotice(null, 550, '2026-11-27', 7), null);
+  assert.equal(Logic.priceNotice({ at: 'こわれた日時', from: 1, to: 550, by: '' }, 550, '2026-11-27', 7), null);
+
+  // 履歴：新しい順。元に戻せるのは、その品のいちばん新しい変更で、今の値段が変更後のままのとき
+  const menus = [{ item: '日替わり弁当', price: 550 }, { item: 'お茶', price: 140 }];
+  assert.deepEqual(Logic.buildPriceHistory(log, 'A店', menus, 10).map((h) => [h.item, h.from, h.to, h.canUndo]), [
+    ['お茶', 120, 130, false],          // 今の値段が 140 なので戻せない
+    ['日替わり弁当', 500, 550, true],
+    ['日替わり弁当', 480, 500, false]   // 古い変更
+  ]);
+  assert.equal(Logic.buildPriceHistory(log, 'A店', menus, 1).length, 1, '件数の上限');
+  assert.deepEqual(Logic.buildPriceHistory(log, 'A店', [], 10).map((h) => h.canUndo), [false, false, false], 'メニューから消えた品');
+  assert.deepEqual(Logic.buildPriceHistory([], 'A店', menus, 10), []);
+});
+
+// =====================================================================
+// 写真の投稿
+// =====================================================================
+
+/** JPEG の先頭（FF D8 FF）で始まる、指定した大きさのデータを作る */
+function jpegDataUrl(bytes) {
+  const data = Buffer.alloc(bytes, 7);
+  data[0] = 0xff; data[1] = 0xd8; data[2] = 0xff; data[3] = 0xe0;
+  return 'data:image/jpeg;base64,' + data.toString('base64');
+}
+
+test('写真：届いたデータの確認（JPEGだけ・大きさの上限）', () => {
+  [300, 301, 302].forEach((size) => {
+    const res = Logic.checkPhotoData(jpegDataUrl(size), 1000);
+    assert.equal(res.ok, true);
+    assert.equal(res.value.bytes, size, '大きさを正しく数える（' + size + '）');
+    assert.equal(Buffer.from(res.value.base64, 'base64').length, size);
+  });
+  assert.equal(Logic.checkPhotoData(jpegDataUrl(1000), 1000).ok, true, '上限ちょうど');
+  assert.match(Logic.checkPhotoData(jpegDataUrl(1001), 1000).message, /写真が大きすぎます/);
+  assert.match(Logic.checkPhotoData(jpegDataUrl(1001), 1000, '小さい画像').message, /小さい画像が大きすぎます/);
+  assert.match(Logic.checkPhotoData('', 1000).message, /届きませんでした/);
+  assert.match(Logic.checkPhotoData(null, 1000).message, /届きませんでした/);
+  assert.match(Logic.checkPhotoData({ length: 5 }, 1000).message, /届きませんでした/);
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2]).toString('base64');
+  assert.match(Logic.checkPhotoData(png, 1000).message, /届きませんでした/, 'PNG は受け付けない');
+  const notJpeg = 'data:image/jpeg;base64,' + Buffer.from('<script>alert(1)</script>').toString('base64');
+  assert.match(Logic.checkPhotoData(notJpeg, 1000).message, /読めませんでした/, '中身が JPEG でない');
+  assert.match(Logic.checkPhotoData(jpegDataUrl(300) + '"><img src=x>', 1000).message, /読めませんでした/, '余分な文字');
+  assert.match(Logic.checkPhotoData(jpegDataUrl(300).slice(0, -1), 1000).message, /読めませんでした/, '途中で切れている');
+});
+
+test('写真：小さい画像の文字・フォルダID・ファイル名', () => {
+  assert.equal(Logic.safeThumb(jpegDataUrl(30)), jpegDataUrl(30));
+  assert.equal(Logic.safeThumb('data:image/png;base64,AAAA'), 'data:image/png;base64,AAAA');
+  assert.equal(Logic.safeThumb('data:image/svg+xml;base64,AAAA'), '', 'SVG は出さない');
+  assert.equal(Logic.safeThumb('https://example.com/a.jpg'), '');
+  assert.equal(Logic.safeThumb('javascript:alert(1)'), '');
+  assert.equal(Logic.safeThumb(''), '');
+  assert.equal(Logic.safeThumb(12345), '');
+
+  assert.equal(Logic.extractDriveFolderId('https://drive.google.com/drive/folders/FOLDER_ID_000000000000?usp=sharing'), 'FOLDER_ID_000000000000');
+  assert.equal(Logic.extractDriveFolderId('https://drive.google.com/drive/u/0/folders/FOLDER_ID_000000000000'), 'FOLDER_ID_000000000000');
+  assert.equal(Logic.extractDriveFolderId(' FOLDER_ID_000000000000 '), 'FOLDER_ID_000000000000');
+  assert.equal(Logic.extractDriveFolderId('写真フォルダ'), '');
+  assert.equal(Logic.extractDriveFolderId(''), '');
+
+  assert.equal(Logic.photoFileName('2026-11-27', '日替わり弁当', 'P20261127-3f9a1c2e'), '2026-11-27_日替わり弁当_3f9a1c2e.jpg');
+  assert.equal(Logic.photoFileName('2026-11-27', 'A/B:C*D', 'P20261127-3f9a1c2e'), '2026-11-27_A_B_C_D_3f9a1c2e.jpg');
+  assert.equal(Logic.photoFileName('2026-11-27', 'あ'.repeat(60), 'P1-12345678').length, '2026-11-27_'.length + 40 + '_12345678.jpg'.length);
+});
+
+test('写真：品ごとに新しい順でまとめる', () => {
+  const photo = (id, dateKey, item, extra) => Object.assign(
+    { id, dateKey, shop: 'A店', item, email: 'a@example.com', by: '一郎', at: dateKey + ' 12:30:00', active: true }, extra || {});
+  const photos = [
+    photo('p1', '2026-11-20', '日替わり弁当'),
+    photo('p2', '2026-11-25', 'のり弁当', { email: 'b@example.com', by: '花子' }),
+    photo('p3', '2026-11-26', '日替わり弁当'),
+    photo('p4', '2026-11-27', '日替わり弁当', { at: '2026-11-27 12:31:00' }),
+    photo('p5', '2026-11-27', '日替わり弁当', { at: '2026-11-27 12:40:00', email: 'B@example.com', by: '花子' }),
+    photo('p6', '2026-11-27', '日替わり弁当', { active: false }),             // 消された写真
+    photo('p7', '2026-11-27', '日替わり弁当', { shop: 'B店' }),               // ほかの店
+    photo('p8', '2026-11-27', 'からあげ弁当', { at: '2026-11-27 12:31:00' }),
+    photo('p9', '2026-11-27', 'からあげ弁当', { at: '2026-11-27 12:31:00' })  // 同じ時刻なら、下の行が新しい
+  ];
+  const index = Logic.buildPhotoIndex(photos, 'A店', '2026-11-27', 'A@example.com', 3);
+  assert.deepEqual(index.items.map((g) => [g.item, g.count, g.photos.map((p) => p.id)]), [
+    ['日替わり弁当', 4, ['p5', 'p4', 'p3']],   // 4枚あるが、出すのは新しい3枚
+    ['からあげ弁当', 2, ['p9', 'p8']],
+    ['のり弁当', 1, ['p2']]
+  ]);
+  assert.deepEqual(index.items[0].photos[0], { id: 'p5', dateKey: '2026-11-27', label: '今日', by: '花子' });
+  assert.equal(index.items[0].photos[2].label, '11/26(木)');
+  assert.equal(index.mineToday, 4, '今日この人が投稿した枚数（ほかの店の分も数える。消した分は数えない）');
+  assert.equal(Logic.buildPhotoIndex(photos, 'A店', '2026-11-27', 'b@example.com', 3).mineToday, 1);
+  assert.deepEqual(Logic.buildPhotoIndex([], 'A店', '2026-11-27', 'a@example.com', 3), { mineToday: 0, items: [] });
+  assert.deepEqual(Logic.buildPhotoIndex(photos, 'C店', '2026-11-27', '', 3), { mineToday: 0, items: [] });
+});

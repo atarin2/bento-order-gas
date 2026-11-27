@@ -20,12 +20,17 @@ var STATUS_CANCELLED = '取消';
 var KIND_NORMAL = '通常';
 var KIND_CUSTOM = '手入力';
 
+/** 写真シートの「状態」列に入る文字 */
+var PHOTO_ACTIVE = '公開';
+var PHOTO_DELETED = '削除';
+
 /** 設定シートの「項目」列に入る文字 */
 var SETTING_KEYS = {
   testMode: 'テストモード',
   defaultDeadline: '既定の締切時刻',
   feedbackUrl: 'フィードバックURL',
-  passphrase: '合言葉'
+  passphrase: '合言葉',
+  photoFolder: '写真フォルダ'
 };
 
 /**
@@ -58,21 +63,22 @@ var SHEET_DEFS = {
     widths: [220, 140, 420, 70, 70],
     notes: {
       '店名': '店名を変えるときは、メニュー・献立表シートの店名も同じ文字に直してください。',
-      'チラシ画像': 'Googleドライブに置いた画像（JPG/PNG）の共有リンクを貼ります。PDFはリンクで開きます。',
+      'チラシ画像': 'Googleドライブに置いた画像（JPG/PNG）の共有リンクを貼ります。チラシが複数枚ある店は、リンクを空白か改行（Alt+Enter）で区切って、同じセルに並べます（6枚まで）。PDFはリンクで開きます。',
       '表示順': '小さい数字ほど上に出ます。空欄でもかまいません。',
       '有効': 'FALSE と書くと「今日の店」の選択肢に出なくなります。空欄は有効です。'
     }
   },
   menus: {
     name: 'メニュー',
-    headers: ['店名', '品名', '値段', '種別', '表示順', '追加者', '追加日時'],
-    text: ['店名', '品名', '種別', '追加者', '追加日時'],
-    widths: [220, 240, 80, 80, 70, 140, 160],
+    headers: ['店名', '品名', '値段', '種別', '表示順', '追加者', '追加日時', '分類'],
+    text: ['店名', '品名', '種別', '追加者', '追加日時', '分類'],
+    widths: [220, 240, 80, 80, 70, 140, 160, 160],
     notes: {
       '店名': '店シートの店名と同じ文字にします。',
       '値段': '数字だけを入れます（円は付けない）。',
       '種別': '「手入力」は、注文画面の「その他」から追加された品です。空欄は通常の品として扱います。',
-      '表示順': '小さい数字ほど上に出ます。空欄でもかまいません。'
+      '表示順': '小さい数字ほど上に出ます。空欄でもかまいません。',
+      '分類': '「弁当」「丼」「単品」などと書くと、注文画面のメニューに見出しとして出ます。同じ分類の品は、続けて並べます。空欄でもかまいません。'
     }
   },
   weekly: {
@@ -83,7 +89,7 @@ var SHEET_DEFS = {
     notes: {
       '開始日': '例：2026/11/30。今日がこの期間に入っている行の画像を表示します。',
       '終了日': '空欄なら開始日から7日間とみなします。',
-      '画像': 'Googleドライブに置いた画像（JPG/PNG）の共有リンクを貼ります。'
+      '画像': 'Googleドライブに置いた画像（JPG/PNG）の共有リンクを貼ります。複数枚あるときは、空白か改行（Alt+Enter）で区切って並べます。'
     }
   },
   daily: {
@@ -109,6 +115,27 @@ var SHEET_DEFS = {
     text: ['日付', 'メール', '氏名', 'チェック者', 'チェック日時', '更新者', '更新日時'],
     widths: [110, 220, 140, 90, 90, 140, 160, 120, 140, 160],
     notes: { 'チェック時の合計': '支払い済みにした時点の合計金額。後で注文が変わったときに「要確認」を出すために使います。' }
+  },
+  priceLog: {
+    name: '値段の履歴',
+    headers: ['日時', '店名', '品名', '前の値段', '新しい値段', '変更者', '今日の注文の修正'],
+    text: ['日時', '店名', '品名', '変更者'],
+    widths: [160, 220, 240, 90, 90, 140, 130],
+    notes: {
+      '日時': 'アプリの画面から値段を変えたときの記録です。手で編集する必要はありません。',
+      '今日の注文の修正': '値段を変えたときに、一緒に金額を直した「その日の注文」の件数です。'
+    }
+  },
+  photos: {
+    name: '写真',
+    headers: ['写真ID', '日付', '店名', '品名', 'ファイルID', '投稿者メール', '投稿者', '投稿日時', '状態', '削除者', '削除日時', '小さい画像'],
+    text: ['写真ID', '日付', '店名', '品名', 'ファイルID', '投稿者メール', '投稿者', '投稿日時', '状態', '削除者', '削除日時', '小さい画像'],
+    widths: [170, 110, 180, 200, 300, 220, 140, 160, 60, 140, 160, 120],
+    notes: {
+      'ファイルID': '写真の本体は Googleドライブの「写真フォルダ」に入っています。これはそのファイルのIDです。',
+      '状態': '「削除」の行は画面に出ません。',
+      '小さい画像': '一覧に出す小さい画像を、文字にして入れてあります。アプリが使うので、編集しないでください。'
+    }
   }
 };
 
@@ -315,6 +342,60 @@ function deleteRow_(def, rowNumber) {
   getSheet_(def).deleteRow(rowNumber);
 }
 
+/**
+ * readRows_ と同じ形で読むが、指定した1列だけは読まない。
+ * 写真シートの「小さい画像」のように、中身が大きい列を毎回読むと遅くなるため。
+ * 読まない列の左側と右側を別々に読んで、つなぎ合わせる。
+ */
+function readRowsSkipping_(def, skipTitle) {
+  var sheet = getSheet_(def);
+  var map = headerMap_(sheet);
+  requireHeaders_(def, map);
+  var last = sheet.getLastRow();
+  if (last < 2) return [];
+  var count = last - 1;
+  var width = sheet.getLastColumn();
+  var skip = map[skipTitle];
+  var left = skip > 1 ? sheet.getRange(2, 1, count, skip - 1).getValues() : null;
+  var right = skip < width ? sheet.getRange(2, skip + 1, count, width - skip).getValues() : null;
+  var titles = Object.keys(map).filter(function (title) { return title !== skipTitle; });
+  var rows = [];
+  for (var i = 0; i < count; i++) {
+    var row = { _row: i + 2 };
+    var empty = true;
+    for (var j = 0; j < titles.length; j++) {
+      var col = map[titles[j]];
+      var v = col < skip ? left[i][col - 1] : right[i][col - skip - 1];
+      row[titles[j]] = v;
+      if (v !== '' && v !== null) empty = false;
+    }
+    if (!empty) rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * 指定した列の、指定した行だけを読む → { 行番号: 値 }
+ * 行が近くにまとまっているときは1回で読み、離れているときは1つずつ読む。
+ */
+function readCells_(def, title, rowNumbers) {
+  var out = {};
+  if (rowNumbers.length === 0) return out;
+  var sheet = getSheet_(def);
+  var map = headerMap_(sheet);
+  requireHeaders_(def, map);
+  var col = map[title];
+  var min = Math.min.apply(null, rowNumbers);
+  var max = Math.max.apply(null, rowNumbers);
+  if (max - min < 200) {
+    var values = sheet.getRange(min, col, max - min + 1, 1).getValues();
+    rowNumbers.forEach(function (r) { out[r] = values[r - min][0]; });
+  } else {
+    rowNumbers.forEach(function (r) { out[r] = sheet.getRange(r, col).getValue(); });
+  }
+  return out;
+}
+
 // =====================================================================
 // 各シートの読み取り（シートの行 → プログラムで扱いやすい形）
 // =====================================================================
@@ -330,8 +411,16 @@ function readSettings_() {
     testMode: Logic.isTrue(raw[SETTING_KEYS.testMode]),
     defaultDeadline: asTime_(raw[SETTING_KEYS.defaultDeadline]) || '09:35',
     feedbackUrl: Logic.safeUrl(asText_(raw[SETTING_KEYS.feedbackUrl])),
-    passphrase: asText_(raw[SETTING_KEYS.passphrase])
+    passphrase: asText_(raw[SETTING_KEYS.passphrase]),
+    photoFolder: asText_(raw[SETTING_KEYS.photoFolder])
   };
+}
+
+/** 設定シートの値を書き換える（項目の行が無ければ足す） */
+function writeSetting_(key, value) {
+  var row = readRows_(SHEET_DEFS.settings).filter(function (r) { return asText_(r['項目']) === key; })[0];
+  if (row) updateCells_(SHEET_DEFS.settings, row._row, { '値': value });
+  else appendObject_(SHEET_DEFS.settings, { '項目': key, '値': value });
 }
 
 /** 利用者シート → [{ row, email, name }] */
@@ -388,7 +477,7 @@ function findShop_(shops, name) {
 
 /**
  * メニューシートから、指定した店の品だけを読む。
- * → [{ row, shop, item, price, kind, order, by, at }]
+ * → [{ row, shop, item, price, kind, group, order, by, at }]
  * 値段が数字でない行は使わない。同じ品名は最初の行だけ使う。
  */
 function readMenus_(shopName) {
@@ -406,6 +495,7 @@ function readMenus_(shopName) {
       item: item,
       price: price.value,
       kind: asText_(r['種別']) === KIND_CUSTOM ? KIND_CUSTOM : KIND_NORMAL,
+      group: asText_(r['分類']),
       order: asNumber_(r['表示順']),
       by: asText_(r['追加者']),
       at: asText_(r['追加日時'])
@@ -494,4 +584,60 @@ function readPayments_(fromKey, toKey) {
       totalAtCheck: asNumber_(r['チェック時の合計'])
     };
   });
+}
+
+/** 値段の履歴シート（古い順）→ [{ row, at, shop, item, from, to, by, fixed }] */
+function readPriceLog_() {
+  return readRows_(SHEET_DEFS.priceLog)
+    .map(function (r) {
+      return {
+        row: r._row,
+        at: asText_(r['日時']),
+        shop: asText_(r['店名']),
+        item: asText_(r['品名']),
+        from: asNumber_(r['前の値段']),
+        to: asNumber_(r['新しい値段']),
+        by: asText_(r['変更者']),
+        fixed: asNumber_(r['今日の注文の修正']) || 0
+      };
+    })
+    .filter(function (e) { return e.item !== '' && e.from !== null && e.to !== null; });
+}
+
+/**
+ * 写真シート → [{ row, id, dateKey, shop, item, fileId, email, by, at, active }]
+ * 「小さい画像」の列は中身が大きいので、ここでは読まない（必要な行だけ readPhotoThumbs_ で読む）。
+ */
+function readPhotos_() {
+  return readRowsSkipping_(SHEET_DEFS.photos, '小さい画像')
+    .map(function (r) {
+      return {
+        row: r._row,
+        id: asText_(r['写真ID']),
+        dateKey: asDateKey_(r['日付']),
+        shop: asText_(r['店名']),
+        item: asText_(r['品名']),
+        fileId: asText_(r['ファイルID']),
+        email: asText_(r['投稿者メール']).toLowerCase(),
+        by: asText_(r['投稿者']),
+        at: asText_(r['投稿日時']),
+        active: asText_(r['状態']) !== PHOTO_DELETED
+      };
+    })
+    .filter(function (p) { return p.id !== '' && p.item !== ''; });
+}
+
+/** 指定した行の「小さい画像」を読む → { 行番号: 画像の文字（表示できない形なら空文字） } */
+function readPhotoThumbs_(rowNumbers) {
+  var raw = readCells_(SHEET_DEFS.photos, '小さい画像', rowNumbers);
+  var out = {};
+  Object.keys(raw).forEach(function (row) { out[row] = Logic.safeThumb(raw[row]); });
+  return out;
+}
+
+function findPhotoById_(photos, id) {
+  for (var i = 0; i < photos.length; i++) {
+    if (photos[i].id === id) return photos[i];
+  }
+  return null;
 }

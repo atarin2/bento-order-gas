@@ -17,8 +17,25 @@ function onOpen() {
     .addToUi();
 }
 
+/**
+ * スプレッドシートのメニューかエディタから実行されたことを確かめる。
+ *
+ * initialize などの関数は名前の最後に _ が付いていないので、Webアプリの画面を開いた人なら
+ * だれでも呼び出せてしまう（スプレッドシートのメニューに出すために、_ を付けられない）。
+ * Webアプリ経由のときは「画面を開いた人」と「実行している人（設置した人）」がちがうので、
+ * そのときは断る。メニューやエディタから実行したときは、この2つは同じ人になる。
+ */
+function requireOperator_() {
+  var active = Logic.toText(Session.getActiveUser().getEmail()).toLowerCase();
+  var effective = Logic.toText(Session.getEffectiveUser().getEmail()).toLowerCase();
+  if (active && effective && active !== effective) {
+    throw new Error('この操作は、スプレッドシートのメニュー「弁当注文」から行ってください。');
+  }
+}
+
 /** 初期化：シートを作り、空のシートにサンプルを入れる */
 function initialize() {
+  requireOperator_();
   setupSheets();
   insertSampleData();
   notify_('初期化が終わりました。「店」「メニュー」シートを実際の内容に書き換えてください。');
@@ -26,6 +43,7 @@ function initialize() {
 
 /** 必要なシートと列を用意する（足りないものだけ作る） */
 function setupSheets() {
+  requireOperator_();
   var book = getBook_();
   book.setSpreadsheetTimeZone(TZ);
   bookTimeZoneCache_ = TZ;
@@ -94,7 +112,8 @@ function ensureSettings_() {
     [SETTING_KEYS.testMode, 'FALSE', '自宅での動作確認用。TRUE にすると利用者を切り替えて試せます。学校で使うときは必ず FALSE にします。'],
     [SETTING_KEYS.defaultDeadline, '09:35', '今日の店を決めるときの、締切時刻の初期値です（例 09:35）。'],
     [SETTING_KEYS.feedbackUrl, '', 'Googleフォームなどの URL（https://〜）を書くと、画面の下に「意見を送る」が出ます。'],
-    [SETTING_KEYS.passphrase, '', '書いておくと、初回の氏名登録のときに入力を求めます（関係者以外に使わせないため）。空欄ならチェックしません。']
+    [SETTING_KEYS.passphrase, '', '書いておくと、初回の氏名登録のときに入力を求めます（関係者以外に使わせないため）。空欄ならチェックしません。'],
+    [SETTING_KEYS.photoFolder, '', '投稿された写真を入れる Googleドライブのフォルダ。空欄のままでかまいません（最初の投稿のときに自動で作り、ここに書き込みます）。']
   ];
   var existing = {};
   readRows_(SHEET_DEFS.settings).forEach(function (r) {
@@ -144,6 +163,7 @@ function removeEmptyDefaultSheet_(book) {
  * 店名・氏名・電話番号・メールはすべて架空のもの。
  */
 function insertSampleData() {
+  requireOperator_();
   if (readRows_(SHEET_DEFS.shops).length === 0) {
     SAMPLE_SHOPS.forEach(function (s, i) {
       appendObject_(SHEET_DEFS.shops, { '店名': s.name, '電話番号': s.phone, 'チラシ画像': '', '表示順': i + 1, '有効': true });
@@ -202,6 +222,7 @@ var SAMPLE_USERS = [
 
 /** テストモードが有効か無効かを、ダイアログで表示する */
 function showTestModeStatus() {
+  requireOperator_();
   var on = readSettings_().testMode;
   var message = on
     ? 'テストモードは【有効】です。\n\n学校で使う前に、設定シートの「テストモード」を FALSE にしてください。'

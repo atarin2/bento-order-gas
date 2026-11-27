@@ -15,7 +15,15 @@ var Logic = (function () {
     noteLength: 100,        // 備考の最大文字数
     maxPrice: 100000,       // 1品の値段の上限（円）
     maxReceived: 1000000,   // 受取金額の上限（円）
-    maxItemsPerPerson: 10   // 1人が1日に注文できる品数
+    maxItemsPerPerson: 10,  // 1人が1日に注文できる品数
+    maxImagesPerShop: 6,    // 1つの店のチラシ（または1週分の献立表）として表示する画像の枚数
+    priceNoticeDays: 7,     // 値段を変えたことを、メニューに何日間お知らせとして出すか
+    photoLongEdge: 1280,    // 写真の長辺（ピクセル）。送る前に端末側でこの大きさまで縮める
+    thumbLongEdge: 200,     // 一覧用の小さい画像の長辺（ピクセル）
+    photoMaxBytes: 1500000, // 縮めた後の写真1枚の上限（バイト。約1.5MB）
+    thumbMaxBytes: 30000,   // 小さい画像の上限（バイト）。文字にしてセルに入れるので、小さくしておく
+    photosPerDay: 5,        // 1人が1日に投稿できる写真の枚数
+    photosPerItem: 5        // 1つの品について、画面に出す写真の枚数（新しい順）
   };
 
   var WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
@@ -415,8 +423,219 @@ var Logic = (function () {
   }
 
   // ===================================================================
+  // 値段の変更
+  // 履歴は { at: "2026-11-27 12:10:00", shop, item, from, to, by, fixed } の形で受け取る
+  // （fixed は、そのとき一緒に直した今日の注文の件数）
+  // ===================================================================
+
+  /**
+   * 値段を変えてよいか確かめる。
+   *   current  : メニューの今の値段
+   *   expected : 操作した人の画面に出ていた値段（ほかの人が先に変えていないかを確かめる）
+   *   next     : 新しい値段（入力されたまま）
+   */
+  function checkPriceChange(current, expected, next) {
+    var price = checkPrice(next);
+    if (!price.ok) return price;
+    if (parseAmount(expected) !== current) {
+      return ng('この品の値段は、ほかの人がすでに変更しています（今は' + formatYen(current) + '）。画面を更新してから、やり直してください。');
+    }
+    if (price.value === current) return ng('今の値段（' + formatYen(current) + '）と同じです。');
+    return price;
+  }
+
+  /**
+   * 値段の変更に合わせて直す注文を選ぶ。
+   * 同じ店・同じ品名で、古い値段のままの注文だけ（1件ずつ金額を直してある注文は対象にしない）。
+   */
+  function pickRepriceTargets(orders, shopName, itemName, oldPrice) {
+    return orders.filter(function (o) {
+      return o.shop === shopName && o.item === itemName && o.price === oldPrice;
+    });
+  }
+
+  /**
+   * 指定した店の履歴から、品ごとの「いちばん新しい変更」を集める → [{ item, entry }]
+   * 履歴はシートの上から順（古い順）に並んでいるので、後に出てきたものを新しいとみなす。
+   */
+  function latestPriceChanges(log, shopName) {
+    var list = [];
+    log.forEach(function (entry) {
+      if (entry.shop !== shopName) return;
+      var found = null;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].item === entry.item) found = list[i];
+      }
+      if (found) found.entry = entry;
+      else list.push({ item: entry.item, entry: entry });
+    });
+    return list;
+  }
+
+  function findLatestChange(latest, itemName) {
+    for (var i = 0; i < latest.length; i++) {
+      if (latest[i].item === itemName) return latest[i].entry;
+    }
+    return null;
+  }
+
+  /**
+   * メニューに出す「値段が変わりました」のお知らせ。
+   * 最近 days 日以内の変更で、今の値段が変更後の値段と同じときだけ返す
+   * （その後スプレッドシートで直接書き換えられていたら、出さない）。
+   * → { from, to, by, label } か null
+   */
+  function priceNotice(entry, currentPrice, todayKey, days) {
+    if (!entry || entry.to !== currentPrice) return null;
+    var dateKey = normalizeDateText(toText(entry.at).slice(0, 10));
+    if (!dateKey || dateKey > todayKey || dateKey < addDays(todayKey, -(days - 1))) return null;
+    return { from: entry.from, to: entry.to, by: entry.by, label: shortDateLabel(dateKey) };
+  }
+
+  /**
+   * 担当者タブに出す、値段の変更履歴（新しい順に limit 件）。
+   * canUndo は「元に戻す」を出してよいか：その品のいちばん新しい変更で、今の値段が変更後のままのとき。
+   * menus は [{ item, price }]。
+   */
+  function buildPriceHistory(log, shopName, menus, limit) {
+    var latest = latestPriceChanges(log, shopName);
+    var rows = log.filter(function (entry) { return entry.shop === shopName; });
+    var out = [];
+    for (var i = rows.length - 1; i >= 0 && out.length < limit; i--) {
+      var entry = rows[i];
+      var menu = null;
+      for (var j = 0; j < menus.length; j++) {
+        if (menus[j].item === entry.item) menu = menus[j];
+      }
+      out.push({
+        at: entry.at,
+        item: entry.item,
+        from: entry.from,
+        to: entry.to,
+        by: entry.by,
+        fixed: entry.fixed,
+        canUndo: !!menu && menu.price === entry.to && findLatestChange(latest, entry.item) === entry
+      });
+    }
+    return out;
+  }
+
+  // ===================================================================
+  // 写真の投稿
+  // ===================================================================
+
+  /**
+   * 画面から届いた写真のデータを確かめる。
+   * 写真は「data:image/jpeg;base64,……」の形の文字で届く（端末側で JPEG に作り直してから送る）。
+   * → { ok: true, value: { base64, bytes } }
+   */
+  function checkPhotoData(dataUrl, maxBytes, what) {
+    var label = what || '写真';
+    var prefix = 'data:image/jpeg;base64,';
+    if (typeof dataUrl !== 'string' || dataUrl.slice(0, prefix.length) !== prefix) {
+      return ng(label + 'のデータが届きませんでした。もう一度、写真を選び直してください。');
+    }
+    var base64 = dataUrl.slice(prefix.length);
+    // JPEG の画像は、base64 にすると必ず「/9j/」で始まる
+    if (base64.length % 4 !== 0 || base64.slice(0, 4) !== '/9j/' || !/^[A-Za-z0-9+\/]+={0,2}$/.test(base64)) {
+      return ng(label + 'のデータを読めませんでした。もう一度、写真を選び直してください。');
+    }
+    var padding = base64.slice(-2) === '==' ? 2 : (base64.slice(-1) === '=' ? 1 : 0);
+    var bytes = base64.length / 4 * 3 - padding;
+    if (bytes > maxBytes) {
+      return ng(label + 'が大きすぎます。別の写真を選ぶか、画面を更新してからやり直してください。');
+    }
+    return ok({ base64: base64, bytes: bytes });
+  }
+
+  /** シートに入っている小さい画像（data URL）が、画像として表示してよい形か。だめなら空文字にする */
+  function safeThumb(value) {
+    var s = toText(value);
+    return /^data:image\/(jpeg|png);base64,[A-Za-z0-9+\/]+={0,2}$/.test(s) ? s : '';
+  }
+
+  /** ドライブのフォルダの共有リンクやIDから、フォルダIDだけを取り出す。読めなければ空文字 */
+  function extractDriveFolderId(text) {
+    var s = toText(text);
+    var m = s.match(/\/folders\/([A-Za-z0-9_-]{15,})/);
+    if (m) return m[1];
+    if (/^[A-Za-z0-9_-]{15,}$/.test(s)) return s;
+    return '';
+  }
+
+  /** ドライブに置く写真のファイル名（例 2026-11-27_日替わり弁当_3f9a1c2e.jpg）。ファイル名に使えない文字は _ にする */
+  function photoFileName(dateKey, itemName, photoId) {
+    var item = toText(itemName).replace(/[\\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 40);
+    return dateKey + '_' + item + '_' + toText(photoId).slice(-8) + '.jpg';
+  }
+
+  /**
+   * 写真の一覧を、画面に出す形にまとめる。
+   *   photos : [{ id, dateKey, shop, item, email, by, at, active }]（シートの上から順）
+   * 指定した店の、消されていない写真を品ごとに分け、品ごとに新しい順で perItem 枚まで残す。
+   * 品の並びは、いちばん新しい写真が新しい順。
+   * → { items: [{ item, count, photos: [{ id, dateKey, label, by }] }], mineToday: 今日この人が投稿した枚数 }
+   */
+  function buildPhotoIndex(photos, shopName, todayKey, email, perItem) {
+    var mine = toText(email).toLowerCase();
+    var mineToday = 0;
+    var groups = [];
+    photos.forEach(function (p, order) {
+      if (!p.active) return;
+      if (mine && p.dateKey === todayKey && toText(p.email).toLowerCase() === mine) mineToday += 1;
+      if (p.shop !== shopName) return;
+      var group = null;
+      for (var i = 0; i < groups.length; i++) {
+        if (groups[i].item === p.item) group = groups[i];
+      }
+      if (!group) {
+        group = { item: p.item, all: [] };
+        groups.push(group);
+      }
+      group.all.push({ photo: p, order: order });
+    });
+
+    // 新しい順：日付 → 投稿日時 → シートで下にあるもの
+    var newerFirst = function (a, b) {
+      if (a.photo.dateKey !== b.photo.dateKey) return a.photo.dateKey < b.photo.dateKey ? 1 : -1;
+      if (a.photo.at !== b.photo.at) return a.photo.at < b.photo.at ? 1 : -1;
+      return b.order - a.order;
+    };
+    groups.forEach(function (g) { g.all.sort(newerFirst); });
+    groups.sort(function (a, b) { return newerFirst(a.all[0], b.all[0]); });
+
+    return {
+      mineToday: mineToday,
+      items: groups.map(function (g) {
+        return {
+          item: g.item,
+          count: g.all.length,
+          photos: g.all.slice(0, perItem).map(function (x) {
+            return {
+              id: x.photo.id,
+              dateKey: x.photo.dateKey,
+              label: x.photo.dateKey === todayKey ? '今日' : shortDateLabel(x.photo.dateKey),
+              by: x.photo.by
+            };
+          })
+        };
+      })
+    };
+  }
+
+  // ===================================================================
   // 画像（Googleドライブ）
   // ===================================================================
+
+  /**
+   * 画像の欄に書かれた文字を、1枚ずつのリンクに分ける。
+   * チラシが複数枚ある店は、リンクを空白・改行・読点（, や 、）で区切って並べて書く。
+   * 多すぎると表示が遅くなるので、max 枚までにする（それより後ろは使わない）。
+   */
+  function splitImageLinks(text, max) {
+    var parts = toText(text).split(/[\s,，、]+/).filter(function (part) { return part !== ''; });
+    return parts.slice(0, max);
+  }
 
   /** ドライブの共有リンクやファイルIDから、ファイルIDだけを取り出す。読めなければ空文字 */
   function extractDriveFileId(text) {
@@ -498,6 +717,18 @@ var Logic = (function () {
     totalsOfPeople: totalsOfPeople,
     unpaidByDate: unpaidByDate,
     diffMyOrders: diffMyOrders,
+    checkPriceChange: checkPriceChange,
+    pickRepriceTargets: pickRepriceTargets,
+    latestPriceChanges: latestPriceChanges,
+    findLatestChange: findLatestChange,
+    priceNotice: priceNotice,
+    buildPriceHistory: buildPriceHistory,
+    checkPhotoData: checkPhotoData,
+    safeThumb: safeThumb,
+    extractDriveFolderId: extractDriveFolderId,
+    photoFileName: photoFileName,
+    buildPhotoIndex: buildPhotoIndex,
+    splitImageLinks: splitImageLinks,
     extractDriveFileId: extractDriveFileId,
     classifyFile: classifyFile,
     canSwitchUser: canSwitchUser
