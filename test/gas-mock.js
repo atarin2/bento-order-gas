@@ -317,6 +317,12 @@ function createGasEnvironment(options) {
         const fileId = newDriveId('FILE');
         state.files[fileId] = { mime: blob.getContentType(), bytes: blob.getBytes(), name: blob.getName(), parents: [id], trashed: false };
         return fileObject(fileId);
+      },
+      createFolder(name) {
+        requireDriveWrite('Folder.createFolder');
+        const childId = newDriveId('FOLDER');
+        state.folders[childId] = { name, trashed: false, parent: id };
+        return folderObject(childId);
       }
     };
   };
@@ -375,6 +381,10 @@ function createGasEnvironment(options) {
         if (!state.folders[id]) throw new Error('フォルダが見つかりません');
         return folderObject(id);
       },
+      getRootFolder() {
+        if (!state.folders.ROOT) state.folders.ROOT = { name: 'マイドライブ', trashed: false };
+        return folderObject('ROOT');
+      },
       createFolder(name) {
         requireDriveWrite('DriveApp.createFolder');
         const id = newDriveId('FOLDER');
@@ -418,9 +428,14 @@ function createGasEnvironment(options) {
     call(name, req) {
       if (typeof context[name] !== 'function') throw new Error('関数がありません: ' + name);
       if (name.endsWith('_')) throw new Error('末尾が _ の関数は画面から呼べません: ' + name);
+      // 本物の Apps Script では、呼び出しのたびに覚えた内容が消える。それと同じにする
+      context.clearSheetCache_();
       const result = context[name](JSON.parse(JSON.stringify(req || {})));
       assertPlain(result, name);
-      return JSON.parse(JSON.stringify(result));
+      // 本物の google.script.run では、オブジェクトの中の値が null の項目は消えて届く（2026-11 に実機で確認）
+      return JSON.parse(JSON.stringify(result), function (key, value) {
+        return value === null && !Array.isArray(this) ? undefined : value;
+      });
     },
     /** ドライブに模擬ファイルを置く（人が自分でアップロードしたファイルの想定。parents はフォルダIDの配列） */
     addFile(id, mime, bytes, parents) { state.files[id] = { mime, bytes, name: id, parents: parents || [], trashed: false }; },

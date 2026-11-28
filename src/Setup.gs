@@ -55,6 +55,8 @@ function setupSheets() {
   Object.keys(SHEET_DEFS).forEach(function (key) {
     ensureSheet_(book, SHEET_DEFS[key]);
   });
+  // 見出しを足したので、それまでに覚えたシートの情報は使わない
+  clearSheetCache_();
   ensureSettings_();
   addShopDropdown_();
   removeEmptyDefaultSheet_(book);

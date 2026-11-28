@@ -179,7 +179,7 @@ test('合言葉：設定されていれば、初回登録で一致が必要', ()
 
     // --- 店が未設定 ---
     let boot = as(env, U1)('apiBootstrap');
-    assert.equal(boot.order.shop, null);
+    assert.equal(boot.order.shop, undefined); // null の項目は、画面には届かない
     assert.throws(() => submit(env, U1, [{ item: '日替わり弁当' }]), /今日の店がまだ決まっていません/);
 
     // --- 今日の店と締切を決める（だれでもできる）---
@@ -307,8 +307,8 @@ test('合言葉：設定されていれば、初回登録で一致が必要', ()
     assert.equal(res.staff.people[0].paidBy, '');
     // 受取金額を空に戻せる
     res = as(env, U2)('apiSetPayment', { dateKey: TODAY, key: p1.key, received: '' });
-    assert.equal(res.staff.people[0].received, null);
-    assert.equal(res.staff.people[0].change, null);
+    assert.equal(res.staff.people[0].received, undefined);
+    assert.equal(res.staff.people[0].change, undefined);
 
     // 受取金額なしで支払い済みにしてもよい
     res = as(env, U2)('apiSetPayment', { dateKey: TODAY, key: staff.people[1].key, paid: true });
@@ -319,7 +319,7 @@ test('合言葉：設定されていれば、初回登録で一致が必要', ()
     env.setNow('2026-11-28T08:00:00+09:00');
     staff = as(env, U1)('apiStaffView', {}).staff;
     assert.equal(staff.dateKey, '2026-11-28');
-    assert.equal(staff.setting, null);
+    assert.equal(staff.setting, undefined);
     assert.deepEqual(staff.unpaidPast, [{ dateKey: TODAY, label: '11/27(金)', people: 2, total: 1120 + 550 }]);
     const past = as(env, U1)('apiStaffView', { dateKey: TODAY }).staff;
     assert.equal(past.isToday, false);
@@ -330,7 +330,7 @@ test('合言葉：設定されていれば、初回登録で一致が必要', ()
     res = as(env, U1)('apiSetPayment', { dateKey: TODAY, key: past.people[2].key, paid: true });
     assert.equal(res.staff.people[2].status, 'paid');
     // 新しい日は、店が決まるまで注文できない
-    assert.equal(as(env, U1)('apiBootstrap').order.shop, null);
+    assert.equal(as(env, U1)('apiBootstrap').order.shop, undefined);
 
     // 書き込みはすべて排他制御の中で行われ、ロックは必ず解放されている
     assert.ok(env.state.lockCount > 10);
@@ -793,7 +793,7 @@ function upload(env, email, req) {
     assert.equal(view.remaining, 4);
 
     // ドライブ：フォルダが自動で1つ作られ、設定シートに書き込まれる。写真はその中に入る
-    const folderIds = Object.keys(env.state.folders);
+    const folderIds = Object.keys(env.state.folders).filter((id) => id !== 'ROOT');
     assert.equal(folderIds.length, 1);
     assert.equal(env.state.folders[folderIds[0]].name, '弁当注文の写真');
     assert.equal(env.sheet('設定').rows().find((r) => r['項目'] === '写真フォルダ')['値'], 'https://drive.google.com/drive/folders/' + folderIds[0]);
@@ -810,7 +810,10 @@ function upload(env, email, req) {
     // --- 2枚目・3枚目（別の人）。フォルダは増えない。品は、新しい写真がある順 ---
     upload(env, U2, { item: 'お茶' });
     view = upload(env, U2);
-    assert.equal(Object.keys(env.state.folders).length, 1);
+    // 写真フォルダは1つだけ。スプレッドシートの場所が分からない模擬環境では、マイドライブの直下に作る
+    const photoFolders = Object.values(env.state.folders).filter((f) => f.name === '弁当注文の写真');
+    assert.equal(photoFolders.length, 1);
+    assert.equal(photoFolders[0].parent, 'ROOT');
     assert.deepEqual(view.items.map((g) => [g.item, g.count, g.photos.map((p) => p.by)]), [
       ['日替わり弁当', 2, ['見本 花子', '見本 一郎']],
       ['お茶', 1, ['見本 花子']]

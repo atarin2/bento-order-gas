@@ -254,18 +254,42 @@
     Object.keys(req || {}).forEach(function (key) { payload[key] = req[key]; });
     if (state.actAs) payload.actAs = state.actAs;
     var quiet = options && options.quiet;
+    var readOnly = READ_ONLY_CALLS.indexOf(name) >= 0;
     if (!quiet) setBusy(1);
     return new Promise(function (resolve, reject) {
-      google.script.run
-        .withSuccessHandler(function (result) {
-          if (!quiet) setBusy(-1);
-          resolve(result);
-        })
-        .withFailureHandler(function (error) {
-          if (!quiet) setBusy(-1);
-          reject(error);
-        })[name](payload);
+      var tries = 0;
+      var run = function () {
+        tries += 1;
+        google.script.run
+          .withSuccessHandler(function (result) {
+            if (!quiet) setBusy(-1);
+            resolve(result);
+          })
+          .withFailureHandler(function (error) {
+            // 通信が一瞬途切れただけのことが多い。読むだけの呼び出しは、1回だけ自動でやり直す
+            if (isNetworkError(error) && readOnly && tries < 2) {
+              setTimeout(run, 1500);
+              return;
+            }
+            if (!quiet) setBusy(-1);
+            if (isNetworkError(error)) {
+              error = new Error(readOnly
+                ? '通信できませんでした。電波の良い場所で、右上の ↻ を押してください。'
+                : '通信が途切れました。送った内容が届いている場合があります。右上の ↻ を押して、画面の内容を確かめてください。');
+            }
+            reject(error);
+          })[name](payload);
+      };
+      run();
     });
+  }
+
+  /** 読むだけで、何も書き換えない呼び出し（やり直しても問題がない） */
+  var READ_ONLY_CALLS = ['apiBootstrap', 'apiStaffView', 'apiPhotos', 'apiImage', 'apiPhotoImage'];
+
+  function isNetworkError(error) {
+    var message = error && error.message ? String(error.message) : String(error);
+    return /NetworkError|HTTP 0/.test(message);
   }
 
   function setBusy(delta) {
@@ -1547,12 +1571,13 @@
       maxlength: 8,
       placeholder: '受取',
       'aria-label': p.name + ' の受取金額',
-      value: p.received === null ? '' : String(p.received),
+      // サーバーから受け取るとき、値が null の項目は消えて undefined になる。どちらも「未入力」として扱う
+      value: p.received == null ? '' : String(p.received),
       onchange: function () { setPayment({ received: received.value }); },
       onkeydown: function (event) { if (event.key === 'Enter') received.blur(); }
     });
 
-    var changeText = p.change === null ? 'お釣り —'
+    var changeText = p.change == null ? 'お釣り —'
       : p.change < 0 ? yen(-p.change) + ' 不足'
         : 'お釣り ' + yen(p.change);
 
@@ -1572,7 +1597,7 @@
         received,
         h('span', null, '円'),
         h('button', { class: 'btn btn-small', type: 'button', onclick: function () { setPayment({ received: p.total }); } }, 'ちょうど'),
-        h('span', { class: 'change' + (p.change !== null && p.change < 0 ? ' short' : '') }, changeText)),
+        h('span', { class: 'change' + (p.change != null && p.change < 0 ? ' short' : '') }, changeText)),
       h('div', { class: 'check-row' },
         h('label', { class: 'check' }, checkbox, '支払い済み'),
         p.paid ? h('span', { class: 'muted' }, '確認：' + p.paidBy + '　' + shortStamp(p.paidAt)) : null,

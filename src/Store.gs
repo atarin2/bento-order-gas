@@ -173,6 +173,50 @@ function headerMap_(sheet) {
   return map;
 }
 
+/**
+ * 1回の処理の中で読んだシートの情報（シート・見出し・最終行・中身）を覚えておく。
+ * スプレッドシートを読む回数が減り、画面の反応が速くなる。
+ * Apps Script は呼び出しのたびに新しく始まるので、覚えた内容が次の呼び出しに残ることはない。
+ * 書き込みの前後や、ロックを取った直後には忘れて、必ず最新の内容を読み直す。
+ */
+var sheetCache_ = {};
+
+function clearSheetCache_() {
+  sheetCache_ = {};
+}
+
+/** シートの情報を返す（覚えていなければ読む） */
+function sheetInfo_(def) {
+  var info = sheetCache_[def.name];
+  if (!info) {
+    var sheet = getSheet_(def);
+    var map = headerMap_(sheet);
+    requireHeaders_(def, map);
+    info = { sheet: sheet, map: map, width: sheet.getLastColumn(), last: sheet.getLastRow(), rows: null };
+    sheetCache_[def.name] = info;
+  }
+  return info;
+}
+
+/** 行の中身を書き換えたときは、覚えていた中身を忘れる */
+function forgetRows_(def) {
+  var info = sheetCache_[def.name];
+  if (info) {
+    info.rows = null;
+    info.dates = null;
+    info.skipped = null;
+  }
+}
+
+/** 覚えていた行を、呼び出し側で書き換えても困らないように写して返す */
+function copyRows_(rows) {
+  return rows.map(function (r) {
+    var copy = {};
+    for (var k in r) copy[k] = r[k];
+    return copy;
+  });
+}
+
 /** 必要な見出しがそろっているか確かめる */
 function requireHeaders_(def, map) {
   def.headers.forEach(function (title) {
@@ -194,6 +238,8 @@ function withLock_(work) {
   } catch (e) {
     throw new Error('ほかの人の操作と重なりました。少し待ってから、もう一度お試しください。');
   }
+  // ロックを待つ間に、ほかの人が書き込んでいるかもしれない。覚えていた内容は使わない
+  clearSheetCache_();
   try {
     var result = work();
     SpreadsheetApp.flush();
@@ -264,13 +310,17 @@ function safeCell_(value) {
  * firstRow, lastRow を省くと、データ全体（2行目〜最終行）を読む。
  */
 function readRows_(def, firstRow, lastRow) {
-  var sheet = getSheet_(def);
-  var map = headerMap_(sheet);
-  requireHeaders_(def, map);
+  var info = sheetInfo_(def);
+  var whole = !firstRow && !lastRow;
+  if (whole && info.rows) return copyRows_(info.rows);
+  var map = info.map;
   var from = firstRow || 2;
-  var to = lastRow || sheet.getLastRow();
-  if (to < from) return [];
-  var values = sheet.getRange(from, 1, to - from + 1, sheet.getLastColumn()).getValues();
+  var to = lastRow || info.last;
+  if (to < from) {
+    if (whole) info.rows = [];
+    return [];
+  }
+  var values = info.sheet.getRange(from, 1, to - from + 1, info.width).getValues();
   var titles = Object.keys(map);
   var rows = [];
   for (var i = 0; i < values.length; i++) {
@@ -283,6 +333,10 @@ function readRows_(def, firstRow, lastRow) {
     }
     if (!empty) rows.push(row);
   }
+  if (whole) {
+    info.rows = rows;
+    return copyRows_(rows);
+  }
   return rows;
 }
 
@@ -291,12 +345,11 @@ function readRows_(def, firstRow, lastRow) {
  * 行が増えても遅くならないように、まず日付の列だけを読んで範囲をしぼる。
  */
 function readRowsByDate_(def, fromKey, toKey) {
-  var sheet = getSheet_(def);
-  var last = sheet.getLastRow();
+  var info = sheetInfo_(def);
+  var last = info.last;
   if (last < 2) return [];
-  var map = headerMap_(sheet);
-  requireHeaders_(def, map);
-  var dates = sheet.getRange(2, map['日付'], last - 1, 1).getValues();
+  if (!info.dates) info.dates = info.sheet.getRange(2, info.map['日付'], last - 1, 1).getValues();
+  var dates = info.dates;
   var first = 0;
   var end = 0;
   for (var i = 0; i < dates.length; i++) {
@@ -315,31 +368,40 @@ function readRowsByDate_(def, fromKey, toKey) {
 
 /** 1行追加する。obj は { 見出し: 値 }。追加した行番号を返す */
 function appendObject_(def, obj) {
-  var sheet = getSheet_(def);
-  var map = headerMap_(sheet);
-  requireHeaders_(def, map);
+  var info = sheetInfo_(def);
+  var map = info.map;
   var row = [];
-  var width = sheet.getLastColumn();
-  for (var i = 0; i < width; i++) row.push('');
+  for (var i = 0; i < info.width; i++) row.push('');
   Object.keys(obj).forEach(function (title) {
     if (map[title]) row[map[title] - 1] = safeCell_(obj[title]);
   });
-  sheet.appendRow(row);
-  return sheet.getLastRow();
+  info.sheet.appendRow(row);
+  forgetRows_(def);
+  info.last = info.sheet.getLastRow();
+  return info.last;
 }
 
 /** 指定した行の、指定した列だけを書き換える。obj は { 見出し: 値 } */
 function updateCells_(def, rowNumber, obj) {
-  var sheet = getSheet_(def);
-  var map = headerMap_(sheet);
-  requireHeaders_(def, map);
-  Object.keys(obj).forEach(function (title) {
-    if (map[title]) sheet.getRange(rowNumber, map[title]).setValue(safeCell_(obj[title]));
-  });
+  var info = sheetInfo_(def);
+  var map = info.map;
+  var cols = Object.keys(obj).filter(function (title) { return map[title]; })
+    .map(function (title) { return { col: map[title], value: safeCell_(obj[title]) }; })
+    .sort(function (a, b) { return a.col - b.col; });
+  // 隣り合う列は、まとめて1回で書く
+  for (var i = 0; i < cols.length; ) {
+    var j = i;
+    while (j + 1 < cols.length && cols[j + 1].col === cols[j].col + 1) j++;
+    var values = cols.slice(i, j + 1).map(function (c) { return c.value; });
+    info.sheet.getRange(rowNumber, cols[i].col, 1, values.length).setValues([values]);
+    i = j + 1;
+  }
+  forgetRows_(def);
 }
 
 function deleteRow_(def, rowNumber) {
   getSheet_(def).deleteRow(rowNumber);
+  delete sheetCache_[def.name];
 }
 
 /**
@@ -348,13 +410,14 @@ function deleteRow_(def, rowNumber) {
  * 読まない列の左側と右側を別々に読んで、つなぎ合わせる。
  */
 function readRowsSkipping_(def, skipTitle) {
-  var sheet = getSheet_(def);
-  var map = headerMap_(sheet);
-  requireHeaders_(def, map);
-  var last = sheet.getLastRow();
+  var info = sheetInfo_(def);
+  if (info.skipped && info.skipped.title === skipTitle) return copyRows_(info.skipped.rows);
+  var sheet = info.sheet;
+  var map = info.map;
+  var last = info.last;
   if (last < 2) return [];
   var count = last - 1;
-  var width = sheet.getLastColumn();
+  var width = info.width;
   var skip = map[skipTitle];
   var left = skip > 1 ? sheet.getRange(2, 1, count, skip - 1).getValues() : null;
   var right = skip < width ? sheet.getRange(2, skip + 1, count, width - skip).getValues() : null;
@@ -371,7 +434,8 @@ function readRowsSkipping_(def, skipTitle) {
     }
     if (!empty) rows.push(row);
   }
-  return rows;
+  info.skipped = { title: skipTitle, rows: rows };
+  return copyRows_(rows);
 }
 
 /**
@@ -381,10 +445,9 @@ function readRowsSkipping_(def, skipTitle) {
 function readCells_(def, title, rowNumbers) {
   var out = {};
   if (rowNumbers.length === 0) return out;
-  var sheet = getSheet_(def);
-  var map = headerMap_(sheet);
-  requireHeaders_(def, map);
-  var col = map[title];
+  var info = sheetInfo_(def);
+  var sheet = info.sheet;
+  var col = info.map[title];
   var min = Math.min.apply(null, rowNumbers);
   var max = Math.max.apply(null, rowNumbers);
   if (max - min < 200) {

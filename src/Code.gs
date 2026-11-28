@@ -751,7 +751,7 @@ function apiPhotoDelete(req) {
 function getPhotoFolder_() {
   var setting = readSettings_().photoFolder;
   if (!setting) {
-    var created = DriveApp.createFolder(PHOTO_FOLDER_NAME);
+    var created = spreadsheetFolder_().createFolder(PHOTO_FOLDER_NAME);
     writeSetting_(SETTING_KEYS.photoFolder, created.getUrl());
     return created;
   }
@@ -769,6 +769,20 @@ function getPhotoFolder_() {
     throw new Error('写真フォルダが、ドライブのゴミ箱に入っています。ゴミ箱から戻すか、設定シートの「写真フォルダ」を空欄にしてください。');
   }
   return folder;
+}
+
+/**
+ * スプレッドシートが入っているフォルダを返す（写真フォルダをその隣に作るため）。
+ * 調べられないときは、マイドライブの直下を返す。
+ */
+function spreadsheetFolder_() {
+  try {
+    var parents = DriveApp.getFileById(SpreadsheetApp.getActiveSpreadsheet().getId()).getParents();
+    if (parents.hasNext()) return parents.next();
+  } catch (e) {
+    // 調べられなくても写真の投稿は続ける
+  }
+  return DriveApp.getRootFolder();
 }
 
 /** ドライブへの保存で起きたエラーを、利用者に見せる文章にする */
