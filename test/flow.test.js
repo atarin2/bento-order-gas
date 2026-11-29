@@ -968,6 +968,9 @@ test('その他の設定：フィードバックURLは https のものだけ画�
 
 test('画面のHTML：index に style と script が差し込まれ、テンプレートの記号が残らない', () => {
   const env = createGasEnvironment({});
+  // シートが無いときは、埋め込みのデータは null（画面の側から読み直す）
+  assert.match(env.context.doGet().getContent(), /window\.INITIAL_BOOT = null;/);
+  env.context.initialize();
   const output = env.context.doGet();
   const html = output.getContent();
   assert.equal(output.title, '弁当注文');
@@ -976,8 +979,14 @@ test('画面のHTML：index に style と script が差し込まれ、テンプ�
   assert.match(html, /google\.script\.run/);
   assert.ok(!html.includes('<?'), 'テンプレートの記号 <? が残っている');
   // 画面側のプログラムに、文法のまちがいがないこと
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-  assert.doesNotThrow(() => new Function(script));
+  const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1]);
+  scripts.forEach((s) => assert.doesNotThrow(() => new Function(s)));
+  const script = scripts.reduce((a, b) => (b.length > a.length ? b : a));
+  // 最初の画面のデータが、ページと一緒に埋め込まれている（開いた人の分）
+  const sandbox = {};
+  new Function('window', scripts[0])(sandbox);
+  assert.equal(typeof sandbox.INITIAL_BOOT, 'object');
+  assert.equal(sandbox.INITIAL_BOOT.appTitle, '弁当注文');
   // 画面側から呼んでいる関数が、サーバー側にすべてあること
   const called = new Set(Array.from(script.matchAll(/call\('(api[A-Za-z]+)'/g), (m) => m[1]));
   assert.ok(called.size >= 10);
@@ -1014,4 +1023,70 @@ test('画面から呼べる関数は api で始まるものと doGet だけ（�
     assert.ok(name.startsWith('api') || allowed.includes(name), '画面から呼べてしまう関数: ' + name);
   });
   assert.ok(exposed.includes('apiBootstrap'));
+});
+
+// =====================================================================
+// お知らせ（店の変更・弁当の到着）
+// =====================================================================
+
+test('お知らせ：注文の後で店が変わると、取り消された人にだけ「注文し直して」と出る', () => {
+  const env = start();
+  openShop(env);
+  submit(env, U1, [{ item: '日替わり弁当' }, { item: 'お茶' }]);
+  submit(env, U2, [{ item: 'のり弁当' }]);
+  // 一郎は、店が変わる前に自分で1品取り消している（これは「店の変更で取り消された」には入らない）
+  submit(env, U1, [{ item: '日替わり弁当' }]);
+
+  env.setNow('08:40');
+  let status = as(env, U3)('apiDayStatus');
+  const keyBefore = status.key;
+  as(env, U3)('apiSetToday', { shop: SHOP2, deadline: '10:00', confirmCancel: true });
+  status = as(env, U3)('apiDayStatus');
+  assert.notEqual(status.key, keyBefore, '店が変わると、状態の文字も変わる');
+
+  const o1 = as(env, U1)('apiBootstrap').order;
+  assert.equal(o1.shopChange.from, SHOP);
+  assert.equal(o1.shopChange.to, SHOP2);
+  assert.equal(o1.shopChange.by, '見本 次郎');
+  assert.equal(o1.shopChange.time, '08:40');
+  assert.deepEqual(o1.shopChange.myCancelled, ['日替わり弁当']);
+  assert.equal(o1.statusKey, status.key);
+  assert.deepEqual(as(env, U2)('apiBootstrap').order.shopChange.myCancelled, ['のり弁当']);
+  // 注文していなかった人にも「店が変わった」は出るが、取り消された品は無い
+  assert.deepEqual(as(env, U3)('apiBootstrap').order.shopChange.myCancelled, []);
+
+  // 注文が無いときに店を変えても、前の記録はそのまま（新しい「店の変更」は記録しない）
+  const env2 = start();
+  openShop(env2);
+  as(env2, U1)('apiSetToday', { shop: SHOP2, deadline: '10:00' });
+  assert.equal(as(env2, U1)('apiBootstrap').order.shopChange, undefined);
+});
+
+test('お知らせ：「弁当が届いた」を押すと、注文した人の画面に出る。取り消せる', () => {
+  const env = start();
+  assert.throws(() => as(env, U1)('apiSetArrived', { arrived: true }), /今日の店がまだ決まっていません/);
+  openShop(env);
+  submit(env, U1, [{ item: '日替わり弁当' }]);
+  env.setNow('12:10');
+
+  const keyBefore = as(env, U2)('apiDayStatus').key;
+  const res = as(env, U2)('apiSetArrived', { arrived: true });
+  assert.deepEqual(res.order.arrival, { time: '12:10', by: '見本 花子' });
+  assert.equal(res.staff.setting.arrivedAt, '12:10');
+  assert.equal(res.staff.setting.arrivedBy, '見本 花子');
+  assert.notEqual(as(env, U1)('apiDayStatus').key, keyBefore);
+  assert.deepEqual(as(env, U1)('apiBootstrap').order.arrival, { time: '12:10', by: '見本 花子' });
+  const daily = env.sheet('日別設定').rows()[0];
+  assert.equal(daily['到着時刻'], '12:10');
+  assert.equal(daily['到着の連絡者'], '見本 花子');
+
+  // 取り消す
+  const undo = as(env, U2)('apiSetArrived', { arrived: false });
+  assert.equal(undo.order.arrival, undefined);
+  assert.equal(as(env, U1)('apiDayStatus').key, keyBefore);
+
+  // 店を変えると「届いた」は消える
+  as(env, U2)('apiSetArrived', { arrived: true });
+  as(env, U2)('apiSetToday', { shop: SHOP2, deadline: '13:00', confirmCancel: true });
+  assert.equal(as(env, U1)('apiBootstrap').order.arrival, undefined);
 });

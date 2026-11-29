@@ -285,7 +285,7 @@
   }
 
   /** 読むだけで、何も書き換えない呼び出し（やり直しても問題がない） */
-  var READ_ONLY_CALLS = ['apiBootstrap', 'apiStaffView', 'apiPhotos', 'apiImage', 'apiPhotoImage'];
+  var READ_ONLY_CALLS = ['apiBootstrap', 'apiStaffView', 'apiPhotos', 'apiImage', 'apiPhotoImage', 'apiDayStatus'];
 
   function isNetworkError(error) {
     var message = error && error.message ? String(error.message) : String(error);
@@ -963,7 +963,31 @@
     state.tab = id;
     render();
     window.scrollTo(0, 0);
-    if (id === 'staff') loadStaff(state.staff ? state.staff.dateKey : state.boot.order.dateKey);
+    if (id !== 'staff') return;
+    if (state.staff) {
+      // 前に読んだ内容をすぐに見せ、裏で最新の内容に入れ替える
+      refreshStaffQuietly();
+    } else {
+      loadStaff(state.boot.order.dateKey);
+    }
+  }
+
+  /** 担当者タブを、「通信中…」を出さずに読み直す。入力中やダイアログを開いている間は描き直さない */
+  function refreshStaffQuietly() {
+    var dateKey = state.staff.dateKey;
+    state.staffRefreshing = true;
+    render();
+    call('apiStaffView', { dateKey: dateKey }, { quiet: true }).then(function (res) {
+      state.staffRefreshing = false;
+      if (state.tab !== 'staff' || !state.staff || state.staff.dateKey !== dateKey || state.paymentPending > 0) return;
+      syncClock(res.now);
+      state.staff = res.staff;
+      if (!state.modalOpen && !isTyping()) render();
+    }, function (error) {
+      state.staffRefreshing = false;
+      if (state.tab === 'staff') render();
+      fail(error);
+    });
   }
 
   function renderFooter() {
@@ -1035,7 +1059,41 @@
       h('div', { class: 'today-shop' }, o.shop.name),
       h('div', { class: 'today-deadline' },
         '締切 ' + trimTime(o.deadline),
-        h('span', { id: 'countdown', class: 'chip ' + (closed ? 'chip-bad' : 'chip-ok') }, countdownText())));
+        h('span', { id: 'countdown', class: 'chip ' + (closed ? 'chip-bad' : 'chip-ok') }, countdownText())),
+      renderMyStatus(o, closed),
+      renderNotices(o));
+  }
+
+  /** 自分の注文の状況（送信済みの内容）を、いつも見える場所に1行で出す */
+  function renderMyStatus(o, closed) {
+    var mine = o.myOrders || [];
+    if (mine.length === 0) {
+      return h('div', { class: 'my-status is-none' }, closed ? 'あなたの注文：ありません' : 'あなたの注文：まだ注文していません');
+    }
+    var total = mine.reduce(function (sum, x) { return sum + x.price; }, 0);
+    return h('div', { class: 'my-status is-done' },
+      'あなたの注文：' + mine.length + '品・' + yen(total) + '（注文済み）');
+  }
+
+  /** お知らせ（弁当の到着、店の変更） */
+  function renderNotices(o) {
+    var box = h('div', { class: 'notices' });
+    if (o.arrival && (o.myOrders || []).length > 0) {
+      append(box, h('div', { class: 'notice-box is-arrival', role: 'status' },
+        h('strong', null, '弁当が届きました'),
+        h('span', null, '（' + trimTime(o.arrival.time) + '　' + o.arrival.by + 'さんが連絡）')));
+    }
+    if (o.shopChange) {
+      var c = o.shopChange;
+      append(box, h('div', { class: 'notice-box is-change', role: 'status' },
+        h('strong', null, '今日の店が変わりました'),
+        h('span', null, c.from + ' → ' + c.to + '（' + c.time + '　' + c.by + 'さんが変更）'),
+        // 注文し直した人には、もう「注文し直して」は出さない
+        c.myCancelled && c.myCancelled.length > 0 && (o.myOrders || []).length === 0
+          ? h('span', { class: 'notice-strong' }, 'あなたの注文（' + c.myCancelled.join('、') + '）は取り消されました。' + c.to + ' のメニューから注文し直してください。')
+          : null));
+    }
+    return box.childNodes.length > 0 ? box : null;
   }
 
   /** 値段が変えられたことのお知らせ（例 "11/27(金) 見本 花子さんが 500円→550円 に変更"） */
@@ -1400,7 +1458,8 @@
       h('button', { class: 'btn btn-small', type: 'button', onclick: function () { loadStaff(addDays(s.dateKey, -1)); } }, '前の日'),
       input,
       h('button', { class: 'btn btn-small', type: 'button', disabled: s.dateKey >= today, onclick: function () { loadStaff(addDays(s.dateKey, 1)); } }, '次の日'),
-      s.isToday ? chip('今日', 'ok') : h('button', { class: 'btn btn-small btn-primary', type: 'button', onclick: function () { loadStaff(today); } }, '今日に戻る'));
+      s.isToday ? chip('今日', 'ok') : h('button', { class: 'btn btn-small btn-primary', type: 'button', onclick: function () { loadStaff(today); } }, '今日に戻る'),
+      state.staffRefreshing ? h('span', { class: 'muted small' }, '最新の内容を確認中…') : null);
   }
 
   function renderUnpaidPast(s) {
@@ -1410,6 +1469,27 @@
         return h('button', { class: 'btn btn-small past-btn', type: 'button', onclick: function () { loadStaff(d.dateKey); } },
           d.label + '　' + d.people + '人　' + yen(d.total));
       })));
+  }
+
+  /** 「弁当が届いた」のボタン。押すと、注文した人の画面に「弁当が届きました」と出る */
+  function renderArrivalRow(s) {
+    var send = function (arrived) {
+      call('apiSetArrived', { arrived: arrived }).then(function (res) {
+        applyResponse(res, false);
+        render();
+        toast(arrived ? '注文した人の画面に「弁当が届きました」と出します' : '「届いた」を取り消しました');
+      }, fail);
+    };
+    if (s.setting.arrivedAt) {
+      return h('div', { class: 'arrival-row is-arrived' },
+        h('span', null, '届いた：' + trimTime(s.setting.arrivedAt) + '　' + s.setting.arrivedBy + 'さんが連絡'),
+        h('button', { class: 'btn btn-small', type: 'button', onclick: function () {
+          confirmDialog('「届いた」を取り消しますか？注文した人の画面から「弁当が届きました」が消えます。', '取り消す').then(function (ok) { if (ok) send(false); });
+        } }, '取り消す'));
+    }
+    return h('div', { class: 'arrival-row' },
+      h('button', { class: 'btn btn-primary', type: 'button', onclick: function () { send(true); } }, '弁当が届いた（みんなに知らせる）'),
+      h('span', { class: 'muted' }, '注文した人の画面に「弁当が届きました」と出ます。'));
   }
 
   function renderSettingCard(s) {
@@ -1433,7 +1513,8 @@
             h('div', { class: 'today-shop' }, s.setting.shop),
             h('div', null, '締切 ' + trimTime(s.setting.deadline)),
             h('div', { class: 'muted' }, s.setting.by + ' さんが設定')),
-          h('button', { class: 'btn btn-small', type: 'button', onclick: function () { state.editSetting = true; render(); } }, '店・締切を変える')));
+          h('button', { class: 'btn btn-small', type: 'button', onclick: function () { state.editSetting = true; render(); } }, '店・締切を変える')),
+        renderArrivalRow(s));
       return card;
     }
 
@@ -1540,6 +1621,67 @@
     return card;
   }
 
+  /** 画面に入力された金額を数に直す（全角数字・「円」・カンマも受け付ける）。読めなければ NaN */
+  function parseYenInput(value) {
+    if (typeof value === 'number') return value;
+    var text = String(value).replace(/[０-９]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); })
+      .replace(/[,，円\s]/g, '');
+    return /^\d{1,7}$/.test(text) ? Number(text) : NaN;
+  }
+
+  /**
+   * 支払いの変更を、サーバーの返事を待たずに画面へ反映する。
+   * 反映できない入力（金額が読めないなど）のときは false を返し、ふつうに送ってサーバーの判断に任せる。
+   */
+  function applyPaymentLocally(s, p, fields) {
+    if (Object.prototype.hasOwnProperty.call(fields, 'received')) {
+      var raw = fields.received;
+      var amount = raw === '' || raw == null ? null : parseYenInput(raw);
+      if (amount !== null && isNaN(amount)) return false;
+      p.received = amount;
+      p.change = amount === null ? null : amount - p.total;
+      p.shortage = amount !== null && amount < p.total;
+    }
+    if (Object.prototype.hasOwnProperty.call(fields, 'paid')) {
+      p.paid = !!fields.paid;
+      p.status = p.paid ? 'paid' : 'unpaid';
+      p.paidBy = p.paid ? state.boot.user.name : '';
+      var d = serverNow();
+      p.paidAt = p.paid ? d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()) + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ':00' : '';
+    }
+    // 人別一覧の合計も数え直す
+    var t = { people: s.people.length, total: 0, unpaidPeople: 0, unpaidTotal: 0, reviewPeople: 0 };
+    s.people.forEach(function (x) {
+      t.total += x.total;
+      if (x.status === 'unpaid') { t.unpaidPeople += 1; t.unpaidTotal += x.total; }
+      if (x.status === 'review') t.reviewPeople += 1;
+    });
+    s.totals = t;
+    return true;
+  }
+
+  /**
+   * 支払いの変更を、順番に1件ずつサーバーへ送る（続けて押しても、押した順に保存される）。
+   * 送り終わって、ほかに待っている変更がなければ、サーバーの最新の内容で描き直す。
+   * 失敗したときは知らせて、サーバーの内容を読み直す。
+   */
+  function savePaymentInBackground(req) {
+    state.paymentPending = (state.paymentPending || 0) + 1;
+    state.paymentQueue = (state.paymentQueue || Promise.resolve()).then(function () {
+      return call('apiSetPayment', req, { quiet: true }).then(function (res) {
+        state.paymentPending -= 1;
+        if (state.paymentPending > 0 || isTyping() || state.modalOpen) return;
+        if (!state.staff || !res.staff || state.staff.dateKey !== res.staff.dateKey) return;
+        applyResponse(res, false);
+        render();
+      }, function (error) {
+        state.paymentPending -= 1;
+        fail(new Error('支払いの記録を保存できませんでした。もう一度入力してください。（' + (error && error.message ? error.message : error) + '）'));
+        loadStaff(req.dateKey);
+      });
+    });
+  }
+
   function renderPerson(s, p) {
     var statusChip = p.status === 'paid' ? chip('支払い済み', 'ok')
       : p.status === 'review' ? chip('要確認：支払い後に注文が変更', 'warn')
@@ -1555,13 +1697,19 @@
     var setPayment = function (fields) {
       var req = { dateKey: s.dateKey, key: p.key };
       Object.keys(fields).forEach(function (k) { req[k] = fields[k]; });
-      call('apiSetPayment', req).then(function (res) {
-        applyResponse(res, false);
-        render();
-      }, function (error) {
-        render();   // 入力欄を元の値に戻す
-        fail(error);
-      });
+      // 先に画面へ反映し、保存は裏で行う（待ち時間を感じさせないため）
+      if (!applyPaymentLocally(s, p, fields)) {
+        call('apiSetPayment', req).then(function (res) {
+          applyResponse(res, false);
+          render();
+        }, function (error) {
+          render();   // 入力欄を元の値に戻す
+          fail(error);
+        });
+        return;
+      }
+      render();
+      savePaymentInBackground(req);
     };
 
     var received = h('input', {
@@ -1890,7 +2038,7 @@
 
   // 60秒ごと：担当者タブを開いている間は、新しい注文を自動で読み込む
   setInterval(function () {
-    if (state.tab !== 'staff' || !state.staff || state.modalOpen || state.busyCount > 0) return;
+    if (state.tab !== 'staff' || !state.staff || state.modalOpen || state.busyCount > 0 || state.paymentPending > 0) return;
     if (document.visibilityState !== 'visible' || isTyping()) return;
     var dateKey = state.staff.dateKey;
     call('apiStaffView', { dateKey: dateKey }, { quiet: true }).then(function (res) {
@@ -1901,6 +2049,33 @@
     }, function () { /* 自動更新の失敗は知らせない（次の回でまた試す） */ });
   }, 60000);
 
+  // 60秒ごと：注文タブを開いている間は、今日の状態（店・締切・店の変更・弁当の到着）が変わっていないかを軽く調べる。
+  // 変わっていたら全体を読み直して、お知らせを出す
+  setInterval(function () {
+    if (state.tab !== 'order' || !state.boot || !state.boot.order || state.modalOpen || state.busyCount > 0) return;
+    if (document.visibilityState !== 'visible' || isTyping()) return;
+    var before = state.boot.order;
+    call('apiDayStatus', {}, { quiet: true }).then(function (res) {
+      if (!state.boot || !state.boot.order || state.boot.order !== before) return;   // その間に読み直していた
+      if (res.dateKey !== before.dateKey || (res.key || '') === (before.statusKey || '')) return;
+      return call('apiBootstrap', {}, { quiet: true }).then(function (boot) {
+        if (state.modalOpen || isTyping()) return;
+        applyBoot(boot);
+        render();
+        var o = boot.order || {};
+        var shopChanged = o.shopChange && (!before.shopChange || before.shopChange.time !== o.shopChange.time);
+        if (shopChanged) {
+          toast('今日の店が変わりました');
+        } else if ((o.shop && o.shop.name) !== (before.shop && before.shop.name) || o.deadline !== before.deadline) {
+          toast('今日の店・締切が更新されました');
+        } else if (o.arrival && !before.arrival && (o.myOrders || []).length > 0) {
+          toast('弁当が届きました');
+        }
+        // 「届いた」の取り消しや、注文していない人への到着の連絡では、知らせを出さない（画面だけ新しくする）
+      });
+    }).catch(function () { /* 自動の確認の失敗は知らせない（次の回でまた試す） */ });
+  }, 60000);
+
   // しばらく別の画面を見ていて戻ってきたら、最新の状態にする
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState !== 'visible' || !state.boot) return;
@@ -1909,9 +2084,25 @@
     reload();
   });
 
+  // 支払いの記録を保存している途中で閉じようとしたら、確認を出す
+  window.addEventListener('beforeunload', function (event) {
+    if (state.paymentPending > 0) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
+
   // ===================================================================
   // 開始
   // ===================================================================
-  reload();
+  // ページと一緒に届いたデータがあれば、それですぐに表示する。
+  // テストモードで別の利用者を選んでいるときは、その人の分を読み直す
+  var initial = window.INITIAL_BOOT;
+  if (initial && !(initial.test && initial.test.enabled && state.actAs)) {
+    applyBoot(initial);
+    render();
+  } else {
+    reload();
+  }
 })();
 </script>

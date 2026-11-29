@@ -40,6 +40,21 @@ function doGet() {
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
+/**
+ * 最初の画面のデータを、ページと一緒に送るための文字（JavaScript の式）。
+ * 画面を開いてから、もう一度サーバーに問い合わせる待ち時間をなくすため。
+ * 失敗したときは null にして、画面の側からいつもどおり読み直す。
+ */
+function initialBootJson_() {
+  try {
+    var json = JSON.stringify(buildBootstrap_(getContext_({})));
+    // <script> の中に安全に埋め込むため、< と改行扱いになる文字を逃がす
+    return json.replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  } catch (e) {
+    return 'null';
+  }
+}
+
 /** index.html の中に、別のHTMLファイル（style, script）を差し込む */
 function include_(fileName) {
   return HtmlService.createHtmlOutputFromFile(fileName).getContent();
@@ -188,6 +203,7 @@ function buildOrderView_(ctx) {
     weeklyCount: 0     // 今週の献立表の枚数
   };
   var daily = readDaily_(today);
+  view.statusKey = dayStatusKey_(daily);
   if (!daily) return view;
 
   var shop = findShop_(shops, daily.shop);
@@ -203,6 +219,22 @@ function buildOrderView_(ctx) {
   view.myOrders = todayOrders
     .filter(function (o) { return o.email === ctx.email; })
     .map(function (o) { return { id: o.id, item: o.item, price: o.price, note: o.note }; });
+
+  // お知らせ：注文が入った後で店が変わった
+  if (daily.previousShop && daily.shopChangedAt) {
+    view.shopChange = {
+      from: daily.previousShop,
+      to: daily.shop,
+      by: daily.shopChangedBy,
+      time: daily.shopChangedAt.slice(11, 16),
+      // この人の注文のうち、店の変更で取り消されたもの
+      myCancelled: readOrders_(today, today).filter(function (o) {
+        return o.email === ctx.email && !isActiveOrder_(o) && o.shop === daily.previousShop && o.updatedAt === daily.shopChangedAt;
+      }).map(function (o) { return o.item; })
+    };
+  }
+  // お知らせ：弁当が届いた
+  if (daily.arrivedAt) view.arrival = { time: daily.arrivedAt, by: daily.arrivedBy };
   return view;
 }
 
@@ -266,7 +298,7 @@ function buildStaffView_(ctx, dateKey) {
     label: Logic.shortDateLabel(dateKey),
     isToday: isToday,
     isFuture: dateKey > today,
-    setting: daily ? { shop: daily.shop, deadline: daily.deadline, by: daily.by, at: daily.at } : null,
+    setting: daily ? { shop: daily.shop, deadline: daily.deadline, by: daily.by, at: daily.at, arrivedAt: daily.arrivedAt, arrivedBy: daily.arrivedBy } : null,
     shop: shopName ? { name: shopName, phone: shop ? shop.phone : '' } : null,
     closed: isToday && daily ? Logic.isClosed(ctx.now.minutes, daily.deadline) : false,
     shopNames: shops.filter(function (s) { return s.enabled; }).map(function (s) { return s.name; }),
@@ -852,19 +884,71 @@ function apiSetToday(req) {
 
     var daily = readDaily_(today);
     var active = readOrders_(today, today).filter(isActiveOrder_);
+    var fields = { '日付': today, '店名': shopName, '締切時刻': deadline, '設定者': ctx.name, '設定日時': ctx.now.stamp };
     if (daily && daily.shop !== shopName && active.length > 0) {
       if (!req.confirmCancel) {
         return { needConfirm: true, orderCount: active.length, currentShop: daily.shop };
       }
       active.forEach(function (o) { cancelOrder_(ctx, o); });
+      // 注文した人の画面に「店が変わったので、注文が取り消されました」と出すための記録。
+      // 取り消した注文の「更新日時」と「店の変更日時」が同じになるので、どの注文が対象かが分かる
+      fields['前の店'] = daily.shop;
+      fields['店の変更者'] = ctx.name;
+      fields['店の変更日時'] = ctx.now.stamp;
     }
-
-    var fields = { '日付': today, '店名': shopName, '締切時刻': deadline, '設定者': ctx.name, '設定日時': ctx.now.stamp };
+    if (daily && daily.shop !== shopName) {
+      // 店が変われば、前の店の「届いた」は意味がない
+      fields['到着時刻'] = '';
+      fields['到着の連絡者'] = '';
+    }
     if (daily) updateCells_(SHEET_DEFS.daily, daily.row, fields);
     else appendObject_(SHEET_DEFS.daily, fields);
     SpreadsheetApp.flush();
     return respond_(ctx, today);
   });
+}
+
+/**
+ * 弁当が届いたことを全員に知らせる（担当者タブから）。req.arrived が false なら取り消す。
+ * 今日の店が決まっている日だけ使える。
+ */
+function apiSetArrived(req) {
+  req = req || {};
+  var ctx = requireUser_(req);
+  return withLock_(function () {
+    ctx.now = nowInfo_();
+    var today = ctx.now.dateKey;
+    var daily = readDaily_(today);
+    if (!daily) throw new Error('今日の店がまだ決まっていません。');
+    var arrived = req.arrived !== false;
+    updateCells_(SHEET_DEFS.daily, daily.row, {
+      '到着時刻': arrived ? ctx.now.time : '',
+      '到着の連絡者': arrived ? ctx.name : ''
+    });
+    SpreadsheetApp.flush();
+    return respond_(ctx, today);
+  });
+}
+
+/**
+ * 今日の状態だけを軽く調べる（注文タブを開いている間、画面から1分ごとに呼ばれる）。
+ * 前回と違っていたら、画面の側で全体を読み直して、お知らせを出す。
+ * → { dateKey, key }  key は店・締切・店の変更・到着をつないだ文字
+ */
+function apiDayStatus(req) {
+  var ctx = requireUser_(req || {});
+  var today = ctx.now.dateKey;
+  var daily = readDaily_(today);
+  return {
+    dateKey: today,
+    key: dayStatusKey_(daily)
+  };
+}
+
+/** 今日の状態を1つの文字にまとめる（変わったかどうかを比べるため） */
+function dayStatusKey_(daily) {
+  if (!daily) return '';
+  return [daily.shop, daily.deadline, daily.shopChangedAt, daily.arrivedAt].join('|');
 }
 
 /**

@@ -15,6 +15,9 @@
   <div id="toast" class="toast" hidden></div>
   <div id="busy" class="busy" hidden><div class="busy-box">通信中…</div></div>
 
+  <!-- 最初の画面のデータ（開いた人の分）。これがあれば、開いてすぐに表示できる -->
+  <script>window.INITIAL_BOOT = <?!= initialBootJson_() ?>;</script>
+
   <!-- 画面の動き（script.html）をここに差し込む -->
   <?!= include_('script') ?>
 </body>

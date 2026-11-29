@@ -52,6 +52,19 @@
     font-size: 15px;
   }
 
+  /* ---------- 自分の注文の状況・お知らせ（注文タブの一番上） ---------- */
+  .my-status { margin-top: 8px; padding: 6px 10px; border-radius: 8px; font-size: 15px; }
+  .my-status.is-done { background: var(--main-soft); color: var(--main-dark); font-weight: 600; }
+  .my-status.is-none { background: var(--info-soft); color: var(--sub); }
+  .notices { display: grid; gap: 8px; margin-top: 10px; }
+  .notice-box { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 8px; font-size: 15px; }
+  .notice-box strong { font-size: 16px; }
+  .notice-box.is-arrival { background: var(--main); color: #fff; }
+  .notice-box.is-change { background: var(--warn-soft); color: var(--warn); }
+  .notice-box .notice-strong { font-weight: 600; color: var(--bad); }
+  .arrival-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .arrival-row.is-arrived span { color: var(--main-dark); font-weight: 600; }
+
   /* ---------- テストモードの帯 ---------- */
   .test-band {
     background: var(--bad);
@@ -382,8 +395,10 @@
   .sticky-text { flex: 1; font-weight: 700; }
 
   /* ---------- 担当者タブ ---------- */
-  .date-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .date-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; position: relative; margin-bottom: 8px; }
   .date-bar .input { flex: 1; min-width: 150px; }
+  /* 「最新の内容を確認中…」は下の部品を押し下げないよう、日付の欄の下に重ねて出す（押し間違いを防ぐ） */
+  .date-bar .small { position: absolute; left: 0; top: 100%; font-size: 11px; line-height: 1.2; margin-top: 1px; pointer-events: none; }
 
   .unpaid-past { background: var(--bad-soft); border-color: #efc4bf; }
   .unpaid-past h2 { color: var(--bad); }

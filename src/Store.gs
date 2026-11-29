@@ -94,10 +94,14 @@ var SHEET_DEFS = {
   },
   daily: {
     name: '日別設定',
-    headers: ['日付', '店名', '締切時刻', '設定者', '設定日時'],
-    text: ['日付', '店名', '締切時刻', '設定者', '設定日時'],
-    widths: [120, 220, 90, 140, 160],
-    notes: { '日付': 'アプリの「担当者」タブから書き込まれます。ふつうは手で編集しません。' }
+    headers: ['日付', '店名', '締切時刻', '設定者', '設定日時', '前の店', '店の変更者', '店の変更日時', '到着時刻', '到着の連絡者'],
+    text: ['日付', '店名', '締切時刻', '設定者', '設定日時', '前の店', '店の変更者', '店の変更日時', '到着時刻', '到着の連絡者'],
+    widths: [120, 220, 90, 140, 160, 220, 140, 160, 90, 140],
+    notes: {
+      '日付': 'アプリの「担当者」タブから書き込まれます。ふつうは手で編集しません。',
+      '前の店': '注文が入った後で店を変えたとき、変える前の店名が入ります（注文画面に「店が変わりました」と出すため）。',
+      '到着時刻': '担当者タブの「弁当が届いた」を押した時刻です。注文画面に「弁当が届きました」と出ます。'
+    }
   },
   orders: {
     name: '注文',
@@ -601,7 +605,12 @@ function readDaily_(dateKey) {
       shop: shop,
       deadline: asTime_(r['締切時刻']) || '09:35',
       by: asText_(r['設定者']),
-      at: asText_(r['設定日時'])
+      at: asText_(r['設定日時']),
+      previousShop: asText_(r['前の店']),
+      shopChangedBy: asText_(r['店の変更者']),
+      shopChangedAt: asText_(r['店の変更日時']),
+      arrivedAt: asTime_(r['到着時刻']),
+      arrivedBy: asText_(r['到着の連絡者'])
     };
   });
   return found;
@@ -621,7 +630,8 @@ function readOrders_(fromKey, toKey) {
         item: asText_(r['品名']),
         price: asNumber_(r['値段']) || 0,
         note: asText_(r['備考']),
-        status: asText_(r['状態'])
+        status: asText_(r['状態']),
+        updatedAt: asText_(r['更新日時'])
       };
     })
     .filter(function (o) { return o.id !== '' && o.item !== ''; });
