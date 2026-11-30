@@ -2,6 +2,7 @@
   "name": "bento-order-gas",
   "version": "1.0.0",
   "description": "職員室の弁当注文アプリ（Google Apps Script）。このファイルはテストとローカル確認のためだけに使う。",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "test": "node --test test/",
