@@ -389,3 +389,55 @@ test('写真：品ごとに新しい順でまとめる', () => {
   assert.deepEqual(Logic.buildPhotoIndex([], 'A店', '2026-11-27', 'a@example.com', 3), { mineToday: 0, items: [] });
   assert.deepEqual(Logic.buildPhotoIndex(photos, 'C店', '2026-11-27', '', 3), { mineToday: 0, items: [] });
 });
+
+test('追加の選択肢：対象の読み取り・選べるものの絞り込み・選んだものの検証', () => {
+  assert.deepEqual(Logic.splitOptionTargets('弁当、 丼,カレー\n単品 '), ['弁当', '丼', 'カレー', '単品']);
+  assert.deepEqual(Logic.splitOptionTargets(''), []);
+  assert.deepEqual(Logic.splitOptionNames('ご飯大盛り、おかず増し'), ['ご飯大盛り', 'おかず増し']);
+
+  const options = [
+    { name: '大盛り', price: 50, targets: ['弁当'] },
+    { name: '温め', price: 0, targets: [] },
+    { name: 'からあげ追加', price: 80, targets: ['からあげ弁当'] }
+  ];
+  assert.deepEqual(Logic.optionsForMenu(options, 'からあげ弁当', '弁当').map((o) => o.name), ['大盛り', '温め', 'からあげ追加']);
+  assert.deepEqual(Logic.optionsForMenu(options, 'お茶', '').map((o) => o.name), ['温め']);
+  assert.deepEqual(Logic.optionsForMenu(undefined, 'お茶', ''), []);
+
+  assert.deepEqual(Logic.checkOptions(['温め', '大盛り', '大盛り', ''], options).value, { names: ['大盛り', '温め'], text: '大盛り、温め', extra: 50 });
+  assert.deepEqual(Logic.checkOptions(undefined, options).value, { names: [], text: '', extra: 0 });
+  assert.equal(Logic.checkOptions('大盛り', options).ok, false, '配列でなければ断る');
+  assert.match(Logic.checkOptions(['特盛'], options).message, /「特盛」は、この品では選べません/);
+  const many = [1, 2, 3, 4, 5, 6].map((n) => ({ name: 'o' + n, price: n, targets: [] }));
+  assert.match(Logic.checkOptions(many.map((o) => o.name), many).message, /5つまで/);
+
+  assert.deepEqual(Logic.checkOptionPrice('').value, 0);
+  assert.equal(Logic.checkOptionPrice('０').value, 0);
+  assert.equal(Logic.checkOptionPrice('-10').ok, false);
+  assert.equal(Logic.itemLabel('日替わり弁当', '大盛り'), '日替わり弁当（大盛り）');
+  assert.equal(Logic.itemLabel('お茶', ''), 'お茶');
+});
+
+test('追加の選択肢：金額・集計・自分の注文の差分に追加の値段が入る', () => {
+  const orders = [
+    order('A', '日替わり弁当', 500, '', { options: '大盛り', extra: 50 }),
+    order('B', '日替わり弁当', 500, ''),
+    order('C', '日替わり弁当', 500, '少なめ', { options: '大盛り', extra: 50 })
+  ];
+  assert.equal(Logic.amountOf(orders[0]), 550);
+  assert.equal(Logic.sumPrices(orders), 1600);
+  const s = Logic.summarizeByItem(orders);
+  assert.deepEqual(s.items.map((g) => [g.item, g.options, g.price, g.count, g.subtotal]), [
+    ['日替わり弁当', '大盛り', 550, 2, 1100],
+    ['日替わり弁当', undefined, 500, 1, 500]
+  ]);
+  assert.match(Logic.buildPhoneText('A店', '2026-11-27', s), /日替わり弁当（大盛り） ×2（少なめ×1）\n日替わり弁当 ×1\n合計 3個 1,600円/);
+  assert.equal(Logic.summarizeByPerson(orders, [])[0].total, 550);
+
+  // 選び直したときだけ更新に入れる。options を省けば変えない
+  const current = [{ id: 'x', note: '', options: '大盛り' }];
+  assert.deepEqual(Logic.diffMyOrders(current, [{ id: 'x', note: '' }]).toUpdate, []);
+  assert.deepEqual(Logic.diffMyOrders(current, [{ id: 'x', note: '', options: { names: ['大盛り'], text: '大盛り', extra: 50 } }]).toUpdate, []);
+  const none = { names: [], text: '', extra: 0 };
+  assert.deepEqual(Logic.diffMyOrders(current, [{ id: 'x', note: '', options: none }]).toUpdate, [{ id: 'x', note: '', options: none }]);
+});

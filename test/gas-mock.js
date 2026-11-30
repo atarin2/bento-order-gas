@@ -188,12 +188,15 @@ class MockBook {
   }
   getSheetByName(name) { return this.sheets.find((s) => s.name === name) || null; }
   getSheets() { return this.sheets.slice(); }
-  insertSheet(name) {
+  // 本物と同じく、位置を省くと「いま開いているシート」の次に入る（ここでは先頭のシートの次とみなす）
+  insertSheet(name, index) {
     if (this.getSheetByName(name)) throw new Error('同じ名前のシートがあります: ' + name);
     const sheet = new MockSheet(this, name);
-    this.sheets.push(sheet);
+    const at = typeof index === 'number' ? index : Math.min(1, this.sheets.length);
+    this.sheets.splice(at, 0, sheet);
     return sheet;
   }
+  getNumSheets() { return this.sheets.length; }
   deleteSheet(sheet) { this.sheets = this.sheets.filter((s) => s !== sheet); }
   getSpreadsheetTimeZone() { return this.timeZone; }
   setSpreadsheetTimeZone(tz) { this.timeZone = tz; }

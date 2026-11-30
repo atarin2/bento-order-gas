@@ -13,6 +13,9 @@ var Logic = (function () {
     personNameLength: 30,   // 氏名の最大文字数
     itemNameLength: 50,     // 品名の最大文字数
     noteLength: 100,        // 備考の最大文字数
+    optionNameLength: 20,   // 追加の選択肢（大盛りなど）の名前の最大文字数
+    maxOptionsPerItem: 5,   // 1品に付けられる追加の数
+    optionTextLength: 100,  // 担当者が直すときの「追加」欄の最大文字数
     maxPrice: 100000,       // 1品の値段の上限（円）
     maxReceived: 1000000,   // 受取金額の上限（円）
     maxItemsPerPerson: 10,  // 1人が1日に注文できる品数
@@ -202,6 +205,22 @@ var Logic = (function () {
     return ok(n);
   }
 
+  /** 追加の値段（大盛りなど）：0円以上の整数。空欄は0円 */
+  function checkOptionPrice(value) {
+    if (value === null || value === undefined || toText(value) === '') return ok(0);
+    var n = parseAmount(value);
+    if (!isWholeNumber(n)) return ng('追加の値段は数字で入力してください。');
+    if (n < 0 || n > LIMITS.maxPrice) return ng('追加の値段は0〜' + formatYen(LIMITS.maxPrice) + 'の範囲で入力してください。');
+    return ok(n);
+  }
+
+  /** 担当者が直すときの「追加」欄の文字 */
+  function checkOptionText(value) {
+    var s = oneLine(value);
+    if (s.length > LIMITS.optionTextLength) return ng('追加は' + LIMITS.optionTextLength + '文字以内で入力してください。');
+    return ok(s);
+  }
+
   /** 受取金額：空欄なら null（未入力）。入力するなら0円以上の整数 */
   function checkReceived(value) {
     if (value === null || value === undefined || toText(value) === '') return ok(null);
@@ -234,11 +253,80 @@ var Logic = (function () {
   // 金額の計算
   // ===================================================================
 
+  /** 注文1品の金額＝値段（品そのもの）＋追加の値段（大盛りなど） */
+  function amountOf(order) {
+    return order.price + (order.extra || 0);
+  }
+
   /** 注文の配列から合計金額を出す */
   function sumPrices(orders) {
     var total = 0;
-    for (var i = 0; i < orders.length; i++) total += orders[i].price;
+    for (var i = 0; i < orders.length; i++) total += amountOf(orders[i]);
     return total;
+  }
+
+  // ===================================================================
+  // 追加の選択肢（ご飯大盛り・おかず増しなど）
+  // 店ごとに「追加の選択肢」シートで決める。選ぶと、その品の金額に足される
+  // ===================================================================
+
+  /** 注文に書く「追加」の区切り（例 "ご飯大盛り、おかず増し"） */
+  var OPTION_SEPARATOR = '、';
+
+  /** 「対象」の欄を、分類名・品名の一覧にする（読点・カンマ・改行で区切る） */
+  function splitOptionTargets(text) {
+    return toText(text).split(/[、,，\r\n]+/).map(toText).filter(function (s) { return s !== ''; });
+  }
+
+  /** 注文の「追加」の文字を、名前の一覧にする */
+  function splitOptionNames(text) {
+    return toText(text).split(OPTION_SEPARATOR).map(toText).filter(function (s) { return s !== ''; });
+  }
+
+  /**
+   * その品で選べる追加だけを残す。
+   *   options : [{ name, price, targets }]（targets が空なら、その店のすべての品で選べる）
+   *   group   : その品の分類（無ければ空文字）
+   */
+  function optionsForMenu(options, itemName, group) {
+    return (options || []).filter(function (o) {
+      if (o.targets.length === 0) return true;
+      return o.targets.indexOf(itemName) >= 0 || (!!group && o.targets.indexOf(group) >= 0);
+    });
+  }
+
+  /**
+   * 画面から届いた「選んだ追加の名前」を確かめる。
+   *   names     : 名前の配列（省略や空なら、追加なし）
+   *   available : その品で選べる追加 [{ name, price }]
+   * 値段は画面から届いた数字ではなく、シートの値段を使う。
+   * → { ok: true, value: { names, text, extra } }  names は available の並び順にそろえる
+   */
+  function checkOptions(names, available) {
+    if (names === null || names === undefined) names = [];
+    if (!Array.isArray(names)) return ng('追加の選び方が正しくありません。画面を更新してください。');
+    var chosen = {};
+    for (var i = 0; i < names.length; i++) {
+      var name = toText(names[i]);
+      if (!name) continue;
+      var found = null;
+      for (var j = 0; j < available.length; j++) {
+        if (available[j].name === name) found = available[j];
+      }
+      if (!found) return ng('「' + name + '」は、この品では選べません。画面を更新してから、やり直してください。');
+      chosen[name] = true;
+    }
+    var picked = available.filter(function (o) { return chosen[o.name]; });
+    if (picked.length > LIMITS.maxOptionsPerItem) return ng('追加は1品につき' + LIMITS.maxOptionsPerItem + 'つまでです。');
+    var extra = 0;
+    picked.forEach(function (o) { extra += o.price; });
+    var list = picked.map(function (o) { return o.name; });
+    return ok({ names: list, text: list.join(OPTION_SEPARATOR), extra: extra });
+  }
+
+  /** 品名と追加をまとめた表示（例 "日替わり弁当（ご飯大盛り）"） */
+  function itemLabel(itemName, optionText) {
+    return optionText ? itemName + '（' + optionText + '）' : itemName;
   }
 
   /** お釣り＝受取金額−合計。受取金額が未入力（null）なら null。不足のときはマイナスになる */
@@ -264,21 +352,25 @@ var Logic = (function () {
 
   /**
    * 電話注文用：品目ごとの個数と備考の内訳。
-   * 同じ品名でも値段がちがえば別の行にする。
+   * 同じ品名でも値段や追加（大盛りなど）がちがえば別の行にする。
+   * price は1品あたりの金額（追加の値段も含む）。options は追加があるときだけ付ける。
    */
   function summarizeByItem(orders) {
     var groups = [];
     var index = {};
     orders.forEach(function (o) {
-      var key = o.item + '\u0000' + o.price;
+      var amount = amountOf(o);
+      var options = o.options || '';
+      var key = o.item + '\u0000' + options + '\u0000' + amount;
       var g = index[key];
       if (!g) {
-        g = { item: o.item, price: o.price, count: 0, subtotal: 0, notes: [] };
+        g = { item: o.item, price: amount, count: 0, subtotal: 0, notes: [] };
+        if (options) g.options = options;
         index[key] = g;
         groups.push(g);
       }
       g.count += 1;
-      g.subtotal += o.price;
+      g.subtotal += amount;
       if (o.note) {
         var found = null;
         for (var i = 0; i < g.notes.length; i++) {
@@ -295,7 +387,7 @@ var Logic = (function () {
   function buildPhoneText(shopName, dateKey, summary) {
     var lines = ['【' + shopName + '】' + shortDateLabel(dateKey)];
     summary.items.forEach(function (g) {
-      var line = g.item + ' ×' + g.count;
+      var line = itemLabel(g.item, g.options) + ' ×' + g.count;
       if (g.notes.length > 0) {
         line += '（' + g.notes.map(function (n) { return n.note + '×' + n.count; }).join('、') + '）';
       }
@@ -326,8 +418,14 @@ var Logic = (function () {
         index[key] = person;
         people.push(person);
       }
-      person.items.push({ id: o.id, item: o.item, price: o.price, note: o.note || '' });
-      person.total += o.price;
+      var line = { id: o.id, item: o.item, price: o.price, note: o.note || '' };
+      // 追加（大盛りなど）があるときだけ付ける。price は品そのものの値段、extra は追加の値段
+      if (o.options) {
+        line.options = o.options;
+        line.extra = o.extra || 0;
+      }
+      person.items.push(line);
+      person.total += amountOf(o);
     });
 
     people.forEach(function (person) {
@@ -414,7 +512,14 @@ var Logic = (function () {
         return;
       }
       kept[s.id] = true;
-      if ((cur.note || '') !== (s.note || '')) toUpdate.push({ id: s.id, note: s.note || '' });
+      // s.options は、追加（大盛りなど）を選び直したときの { names, text, extra }。省略なら変えない
+      var noteChanged = (cur.note || '') !== (s.note || '');
+      var optionsChanged = !!s.options && (cur.options || '') !== s.options.text;
+      if (noteChanged || optionsChanged) {
+        var u = { id: s.id, note: s.note || '' };
+        if (optionsChanged) u.options = s.options;
+        toUpdate.push(u);
+      }
     });
     var toCancel = current
       .filter(function (o) { return !kept[o.id]; })
@@ -704,6 +809,15 @@ var Logic = (function () {
     checkItemName: checkItemName,
     checkNote: checkNote,
     checkPrice: checkPrice,
+    checkOptionPrice: checkOptionPrice,
+    checkOptionText: checkOptionText,
+    amountOf: amountOf,
+    OPTION_SEPARATOR: OPTION_SEPARATOR,
+    splitOptionTargets: splitOptionTargets,
+    splitOptionNames: splitOptionNames,
+    optionsForMenu: optionsForMenu,
+    checkOptions: checkOptions,
+    itemLabel: itemLabel,
     checkReceived: checkReceived,
     checkDeadline: checkDeadline,
     checkDateKey: checkDateKey,

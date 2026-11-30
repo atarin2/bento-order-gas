@@ -67,7 +67,8 @@ function ensureSheet_(book, def) {
   var sheet = book.getSheetByName(def.name);
   var created = false;
   if (!sheet) {
-    sheet = book.insertSheet(def.name);
+    // 位置を指定しないと「いま開いているシート」の次に入るので、いちばん右に足す
+    sheet = book.insertSheet(def.name, book.getNumSheets());
     sheet.getRange(1, 1, 1, def.headers.length).setValues([def.headers]);
     created = true;
   } else {
@@ -128,7 +129,7 @@ function ensureSettings_() {
   });
 }
 
-/** メニュー・献立表シートの「店名」を、店シートから選べるプルダウンにする */
+/** メニュー・追加の選択肢・献立表シートの「店名」を、店シートから選べるプルダウンにする */
 function addShopDropdown_() {
   var book = getBook_();
   var shopSheet = book.getSheetByName(SHEET_DEFS.shops.name);
@@ -138,7 +139,7 @@ function addShopDropdown_() {
     .requireValueInRange(source, true)
     .setAllowInvalid(true)   // 一覧にない店名を入れてもエラーにはしない（警告だけ）
     .build();
-  [SHEET_DEFS.menus, SHEET_DEFS.weekly].forEach(function (def) {
+  [SHEET_DEFS.menus, SHEET_DEFS.options, SHEET_DEFS.weekly].forEach(function (def) {
     var sheet = book.getSheetByName(def.name);
     var col = headerMap_(sheet)['店名'];
     sheet.getRange(2, col, sheet.getMaxRows() - 1, 1).setDataValidation(rule);
@@ -178,6 +179,13 @@ function insertSampleData() {
       });
     });
   }
+  if (readRows_(SHEET_DEFS.options).length === 0) {
+    SAMPLE_SHOPS.forEach(function (s) {
+      (s.options || []).forEach(function (o, i) {
+        appendObject_(SHEET_DEFS.options, { '店名': s.name, '名前': o[0], '値段': o[1], '対象': o[2], '表示順': i + 1 });
+      });
+    });
+  }
   if (readRows_(SHEET_DEFS.users).length === 0) {
     var stamp = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
     SAMPLE_USERS.forEach(function (u) {
@@ -186,15 +194,20 @@ function insertSampleData() {
   }
 }
 
-/** サンプルの店とメニュー（すべて架空） */
+/**
+ * サンプルの店とメニュー（すべて架空）。
+ * options は追加の選択肢 [名前, 値段, 対象（品名を読点で区切る。空なら全品）]
+ */
 var SAMPLE_SHOPS = [
   {
     name: 'あおぞら弁当（サンプル）', phone: '000-0000-0001',
-    menus: [['日替わり弁当', 500], ['からあげ弁当', 550], ['のり弁当', 420], ['幕の内弁当', 650], ['お茶', 120]]
+    menus: [['日替わり弁当', 500], ['からあげ弁当', 550], ['のり弁当', 420], ['幕の内弁当', 650], ['お茶', 120]],
+    options: [['ご飯大盛り', 50, '日替わり弁当、からあげ弁当、のり弁当、幕の内弁当'], ['からあげ1個追加', 80, 'からあげ弁当']]
   },
   {
     name: 'こもれび亭（サンプル）', phone: '000-0000-0002',
-    menus: [['日替わり弁当', 520], ['焼き魚弁当', 600], ['ハンバーグ弁当', 620], ['おにぎり2個セット', 300]]
+    menus: [['日替わり弁当', 520], ['焼き魚弁当', 600], ['ハンバーグ弁当', 620], ['おにぎり2個セット', 300]],
+    options: [['ご飯大盛り', 60, '日替わり弁当、焼き魚弁当、ハンバーグ弁当'], ['ご飯少なめ', 0, '日替わり弁当、焼き魚弁当、ハンバーグ弁当']]
   },
   {
     name: 'キッチンひだまり（サンプル）', phone: '000-0000-0003',

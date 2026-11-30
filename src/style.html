@@ -371,6 +371,13 @@
   .cart-name { flex: 1; font-weight: 700; }
   .cart-price { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .cart-note-text { color: var(--sub); font-size: 15px; }
+  /* 追加の選択肢（ご飯大盛りなど） */
+  .cart-options { display: flex; flex-wrap: wrap; gap: 6px; }
+  .option-check { font-weight: 400; min-height: 40px; }
+  .option-check:has(input:checked) { background: var(--main-soft); border-color: #b9dccd; font-weight: 700; }
+  .menu-options { display: block; font-size: 13px; font-weight: 400; color: var(--sub); }
+  .summary-option { font-weight: 700; }
+  .pi-option { color: var(--main); font-weight: 700; margin-left: 2px; }
   .total-row {
     display: flex;
     justify-content: space-between;

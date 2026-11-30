@@ -211,14 +211,22 @@ function buildOrderView_(ctx) {
   view.deadline = daily.deadline;
   view.closed = Logic.isClosed(ctx.now.minutes, daily.deadline);
   var todayOrders = readOrders_(today, today).filter(isActiveOrder_);
-  view.menus = buildMenuView_(readMenus_(daily.shop), daily.shop, todayOrders, readPriceLog_(), today);
+  view.menus = buildMenuView_(readMenus_(daily.shop), daily.shop, todayOrders, readPriceLog_(), today, readOptions_(daily.shop));
   view.flyerCount = imageLinks_(shop ? shop.flyer : '').length;
   view.weeklyCount = imageLinks_(weeklyImageText_(daily.shop, today)).length;
   view.hasFlyer = view.flyerCount > 0;
   view.hasWeekly = view.weeklyCount > 0;
   view.myOrders = todayOrders
     .filter(function (o) { return o.email === ctx.email; })
-    .map(function (o) { return { id: o.id, item: o.item, price: o.price, note: o.note }; });
+    .map(function (o) {
+      var mine = { id: o.id, item: o.item, price: o.price, note: o.note };
+      // 追加（大盛りなど）があるときだけ付ける。options は名前の配列、extra は追加の値段
+      if (o.options) {
+        mine.options = Logic.splitOptionNames(o.options);
+        mine.extra = o.extra;
+      }
+      return mine;
+    });
 
   // お知らせ：注文が入った後で店が変わった
   if (daily.previousShop && daily.shopChangedAt) {
@@ -230,7 +238,7 @@ function buildOrderView_(ctx) {
       // この人の注文のうち、店の変更で取り消されたもの
       myCancelled: readOrders_(today, today).filter(function (o) {
         return o.email === ctx.email && !isActiveOrder_(o) && o.shop === daily.previousShop && o.updatedAt === daily.shopChangedAt;
-      }).map(function (o) { return o.item; })
+      }).map(function (o) { return Logic.itemLabel(o.item, o.options); })
     };
   }
   // お知らせ：弁当が届いた
@@ -239,16 +247,19 @@ function buildOrderView_(ctx) {
 }
 
 /**
- * 画面に渡すメニューの一覧 → [{ item, price, kind, group, ordered, changed }]
+ * 画面に渡すメニューの一覧 → [{ item, price, kind, group, options, ordered, changed }]
  *   group   : 分類（「弁当」「丼」など。メニューの見出しになる）。空欄なら付けない
+ *   options : この品で選べる追加（大盛りなど）[{ name, price }]。無ければ付けない
  *   ordered : 今日の注文のうち、この品・この値段のものの件数（値段を変えるときに「○件も直す」と出すため）。0件なら付けない
  *   changed : 最近この品の値段が変えられていたら、そのお知らせ { from, to, by, label }。無ければ付けない
  */
-function buildMenuView_(menus, shopName, todayOrders, priceLog, today) {
+function buildMenuView_(menus, shopName, todayOrders, priceLog, today, options) {
   var latest = Logic.latestPriceChanges(priceLog, shopName);
   return menus.map(function (m) {
     var out = { item: m.item, price: m.price, kind: m.kind };
     if (m.group) out.group = m.group;
+    var choices = Logic.optionsForMenu(options, m.item, m.group);
+    if (choices.length > 0) out.options = choices.map(function (o) { return { name: o.name, price: o.price }; });
     var ordered = Logic.pickRepriceTargets(todayOrders, shopName, m.item, m.price).length;
     if (ordered > 0) out.ordered = ordered;
     var notice = Logic.priceNotice(Logic.findLatestChange(latest, m.item), m.price, today, Logic.LIMITS.priceNoticeDays);
@@ -308,7 +319,7 @@ function buildStaffView_(ctx, dateKey) {
     people: people,
     totals: Logic.totalsOfPeople(people),
     names: names,
-    menus: buildMenuView_(menus, shopName, todayOrders, priceLog, today),
+    menus: buildMenuView_(menus, shopName, todayOrders, priceLog, today, shopName ? readOptions_(shopName) : []),
     priceHistory: Logic.buildPriceHistory(priceLog, shopName, menus, PRICE_HISTORY_ROWS),
     customMenus: menus
       .filter(function (m) { return m.kind === KIND_CUSTOM; })
@@ -339,18 +350,22 @@ function newOrderId_(dateKey) {
 }
 
 /**
- * 画面から届いた「新しく追加する1品」を検証して { item, price, note, other } に整える。
+ * 画面から届いた「新しく追加する1品」を検証して { item, price, note, options, other } に整える。
  * ・メニューから選んだ品：値段は画面から届いた数字ではなく、メニューシートの値段を使う
  * ・その他（手入力）：品名と値段を検証する
+ * ・追加（大盛りなど）：その品で選べるものか確かめ、値段は「追加の選択肢」シートの値段を使う
+ *   options は { names, text, extra }
  */
-function checkNewItem_(raw, menus) {
+function checkNewItem_(raw, menus, options) {
   raw = raw || {};
   var note = unwrap_(Logic.checkNote(raw.note));
   if (raw.other) {
+    var name = unwrap_(Logic.checkItemName(raw.item));
     return {
-      item: unwrap_(Logic.checkItemName(raw.item)),
+      item: name,
       price: unwrap_(Logic.checkPrice(raw.price)),
       note: note,
+      options: unwrap_(Logic.checkOptions(raw.options, Logic.optionsForMenu(options, name, ''))),
       other: true
     };
   }
@@ -358,7 +373,19 @@ function checkNewItem_(raw, menus) {
   if (!menu) {
     throw new Error('「' + Logic.toText(raw.item) + '」はメニューにありません。画面を更新してから、やり直してください。');
   }
-  return { item: menu.item, price: menu.price, note: note, other: false };
+  return {
+    item: menu.item,
+    price: menu.price,
+    note: note,
+    options: unwrap_(Logic.checkOptions(raw.options, Logic.optionsForMenu(options, menu.item, menu.group))),
+    other: false
+  };
+}
+
+/** 注文の行に書く「追加」「追加の値段」（追加が無ければ空欄） */
+function optionCells_(options) {
+  var has = options && options.names.length > 0;
+  return { '追加': has ? options.text : '', '追加の値段': has ? options.extra : '' };
 }
 
 /**
@@ -367,7 +394,7 @@ function checkNewItem_(raw, menus) {
  * 「その他」で入力された品は、メニューの候補にも足す。
  */
 function addOrder_(ctx, dateKey, shopName, person, item, menus) {
-  appendObject_(SHEET_DEFS.orders, {
+  var row = {
     '注文ID': newOrderId_(dateKey),
     '日付': dateKey,
     '店名': shopName,
@@ -379,7 +406,10 @@ function addOrder_(ctx, dateKey, shopName, person, item, menus) {
     '状態': STATUS_ACTIVE,
     '入力者': ctx.name,
     '入力日時': ctx.now.stamp
-  });
+  };
+  var cells = optionCells_(item.options);
+  Object.keys(cells).forEach(function (k) { row[k] = cells[k]; });
+  appendObject_(SHEET_DEFS.orders, row);
   if (item.other && !findMenu_(menus, item.item)) {
     appendObject_(SHEET_DEFS.menus, {
       '店名': shopName,
@@ -506,6 +536,7 @@ function apiSubmitMyOrders(req) {
     }
 
     var menus = readMenus_(daily.shop);
+    var options = readOptions_(daily.shop);
     var mine = readOrders_(today, today).filter(function (o) {
       return isActiveOrder_(o) && o.email === ctx.email;
     });
@@ -513,8 +544,20 @@ function apiSubmitMyOrders(req) {
     // 先に全部を検証する（途中まで書いてからエラーになるのを避ける）
     var cleaned = req.items.map(function (raw) {
       raw = raw || {};
-      if (raw.id) return { id: String(raw.id), note: unwrap_(Logic.checkNote(raw.note)) };
-      return checkNewItem_(raw, menus);
+      if (raw.id) {
+        var kept = { id: String(raw.id), note: unwrap_(Logic.checkNote(raw.note)) };
+        // 追加（大盛りなど）を選び直したとき。options が届かなければ、今のままにする
+        var current = findOrderById_(mine, kept.id);
+        if (current && Array.isArray(raw.options)) {
+          var names = raw.options.map(Logic.toText).filter(function (s) { return s !== ''; });
+          if (names.join(Logic.OPTION_SEPARATOR) !== current.options) {
+            var menu = findMenu_(menus, current.item);
+            kept.options = unwrap_(Logic.checkOptions(names, Logic.optionsForMenu(options, current.item, menu ? menu.group : '')));
+          }
+        }
+        return kept;
+      }
+      return checkNewItem_(raw, menus, options);
     });
     var diff = Logic.diffMyOrders(mine, cleaned);
     if (diff.stale) {
@@ -525,11 +568,12 @@ function apiSubmitMyOrders(req) {
       cancelOrder_(ctx, findOrderById_(mine, id));
     });
     diff.toUpdate.forEach(function (u) {
-      updateCells_(SHEET_DEFS.orders, findOrderById_(mine, u.id).row, {
-        '備考': u.note,
-        '更新者': ctx.name,
-        '更新日時': ctx.now.stamp
-      });
+      var fields = { '備考': u.note, '更新者': ctx.name, '更新日時': ctx.now.stamp };
+      if (u.options) {
+        var cells = optionCells_(u.options);
+        Object.keys(cells).forEach(function (k) { fields[k] = cells[k]; });
+      }
+      updateCells_(SHEET_DEFS.orders, findOrderById_(mine, u.id).row, fields);
     });
     diff.toAdd.forEach(function (item) {
       addOrder_(ctx, today, daily.shop, { email: ctx.email, name: ctx.name }, item, menus);
@@ -973,7 +1017,7 @@ function apiStaffAddOrder(req) {
         : 'この日は店が設定されていないため、注文を追加できません。');
     }
     var menus = readMenus_(daily.shop);
-    var item = checkNewItem_(req.item, menus);
+    var item = checkNewItem_(req.item, menus, readOptions_(daily.shop));
 
     // 氏名から人を特定する。登録済みの人ならメールを付ける（本人の注文画面にも出る）
     var users = readUsers_();
@@ -1000,8 +1044,10 @@ function apiStaffAddOrder(req) {
 }
 
 /**
- * 注文1品の修正（品名・値段・備考）。締切後でも修正できる。
- * req = { dateKey, id, item, price, note }
+ * 注文1品の修正（品名・値段・備考・追加）。締切後でも修正できる。
+ * req = { dateKey, id, item, price, note, options, extra }
+ *   options … 追加（例 "ご飯大盛り"）の文字。extra … 追加の値段。
+ *   options が届かないとき（古い画面から）は、追加は変えない。
  */
 function apiStaffUpdateOrder(req) {
   req = req || {};
@@ -1010,6 +1056,9 @@ function apiStaffUpdateOrder(req) {
   var itemName = unwrap_(Logic.checkItemName(req.item));
   var price = unwrap_(Logic.checkPrice(req.price));
   var note = unwrap_(Logic.checkNote(req.note));
+  var hasOptions = Object.prototype.hasOwnProperty.call(req, 'options');
+  var optionText = hasOptions ? unwrap_(Logic.checkOptionText(req.options)) : '';
+  var extra = hasOptions ? unwrap_(Logic.checkOptionPrice(req.extra)) : 0;
 
   return withLock_(function () {
     ctx.now = nowInfo_();
@@ -1017,13 +1066,19 @@ function apiStaffUpdateOrder(req) {
     if (!order) {
       throw new Error('この注文は見つかりませんでした（すでに取消されている可能性があります）。画面を更新してください。');
     }
-    updateCells_(SHEET_DEFS.orders, order.row, {
+    var fields = {
       '品名': itemName,
       '値段': price,
       '備考': note,
       '更新者': ctx.name,
       '更新日時': ctx.now.stamp
-    });
+    };
+    if (hasOptions) {
+      // 追加を空にしたら、追加の値段も0にする（金額だけが残らないように）
+      fields['追加'] = optionText;
+      fields['追加の値段'] = optionText ? extra : '';
+    }
+    updateCells_(SHEET_DEFS.orders, order.row, fields);
     SpreadsheetApp.flush();
     return respond_(ctx, dateKey);
   });

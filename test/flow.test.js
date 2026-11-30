@@ -48,9 +48,12 @@ const activeOrders = (env) => env.sheet('注文').rows().filter((r) => r['状態
 // 初期化
 // =====================================================================
 
-const SHEET_NAMES = ['設定', '利用者', '店', 'メニュー', '献立表', '日別設定', '注文', '支払い', '値段の履歴', '写真'];
+const SHEET_NAMES = ['設定', '利用者', '店', 'メニュー', '追加の選択肢', '献立表', '日別設定', '注文', '支払い', '値段の履歴', '写真'];
 
-test('初期化：10枚のシートとサンプルができる。2回実行しても増えない', () => {
+/** サンプルの「あおぞら弁当」で、弁当に付く追加の選択肢 */
+const OOMORI = [{ name: 'ご飯大盛り', price: 50 }];
+
+test('初期化：11枚のシートとサンプルができる。2回実行しても増えない', () => {
   const env = createGasEnvironment({});
   env.context.initialize();
   const names = env.book.getSheets().map((s) => s.getName());
@@ -188,7 +191,7 @@ test('合言葉：設定されていれば、初回登録で一致が必要', ()
     assert.equal(res.order.deadline, '09:35');
     assert.equal(res.order.closed, false);
     assert.equal(res.staff.setting.by, '見本 花子');
-    assert.deepEqual(res.order.menus[0], { item: '日替わり弁当', price: 500, kind: '通常' });
+    assert.deepEqual(res.order.menus[0], { item: '日替わり弁当', price: 500, kind: '通常', options: OOMORI });
 
     // --- 注文（複数の品・備考・その他）---
     res = submit(env, U1, [
@@ -426,8 +429,8 @@ test('メニューの分類：書いてあれば画面に渡す。空欄なら�
   menuSheet.put(2, '分類', '弁当');
   menuSheet.put(6, '分類', '　飲み物 ');
   let menus = as(env, U1)('apiBootstrap').order.menus;
-  assert.deepEqual(menus[0], { item: '日替わり弁当', price: 500, kind: '通常', group: '弁当' });
-  assert.deepEqual(menus[1], { item: 'からあげ弁当', price: 550, kind: '通常' }, '空欄なら付けない');
+  assert.deepEqual(menus[0], { item: '日替わり弁当', price: 500, kind: '通常', group: '弁当', options: OOMORI });
+  assert.deepEqual(menus[1].group, undefined, '空欄なら付けない');
   assert.equal(menus[4].group, '飲み物', '前後の空白は取る');
   assert.equal(as(env, U1)('apiStaffView', { dateKey: TODAY }).staff.menus[0].group, '弁当');
 
@@ -666,14 +669,14 @@ test('画像：1つの店にチラシが複数枚あるときは、空白・改�
     as(env, U1)('apiSetPayment', { dateKey: TODAY, key: 'e:' + U1, received: 1000, paid: true });
 
     // 画面には「今日この値段で入っている注文」の件数が出る（値段を変える画面で使う）
-    assert.deepEqual(as(env, U2)('apiBootstrap').order.menus[0], { item: '日替わり弁当', price: 500, kind: '通常', ordered: 2 });
+    assert.deepEqual(as(env, U2)('apiBootstrap').order.menus[0], { item: '日替わり弁当', price: 500, kind: '通常', options: OOMORI, ordered: 2 });
 
     // --- 値段を変える（締切後でも、だれでもできる）---
     env.setNow('12:10');
     let res = as(env, U2)('apiChangePrice', { shop: SHOP, item: '日替わり弁当', expectedPrice: 500, newPrice: '５５０', fixToday: true, dateKey: TODAY });
     assert.equal(res.fixed, 2);
     assert.deepEqual(res.order.menus[0], {
-      item: '日替わり弁当', price: 550, kind: '通常', ordered: 2,
+      item: '日替わり弁当', price: 550, kind: '通常', options: OOMORI, ordered: 2,
       changed: { from: 500, to: 550, by: '見本 花子', label: '11/27(金)' }
     });
     assert.deepEqual(dailyPrices('見本 一郎', TODAY), [550]);
@@ -1089,4 +1092,135 @@ test('お知らせ：「弁当が届いた」を押すと、注文した人の�
   as(env, U2)('apiSetArrived', { arrived: true });
   as(env, U2)('apiSetToday', { shop: SHOP2, deadline: '13:00', confirmCancel: true });
   assert.equal(as(env, U1)('apiBootstrap').order.arrival, undefined);
+});
+
+// =====================================================================
+// 追加の選択肢（ご飯大盛りなど）
+// =====================================================================
+
+test('追加の選択肢：品ごとに選べる追加だけを渡す。選ぶと金額に足され、集計・支払いにも入る', () => {
+  const env = start();
+  openShop(env);
+  const menus = as(env, U1)('apiBootstrap').order.menus;
+  assert.deepEqual(menus.find((m) => m.item === 'からあげ弁当').options,
+    [{ name: 'ご飯大盛り', price: 50 }, { name: 'からあげ1個追加', price: 80 }], '対象の品名に当てはまるものだけ');
+  assert.equal(menus.find((m) => m.item === 'お茶').options, undefined, '対象外の品には付けない');
+
+  // 画面から届いた値段は使わず、シートの値段で足す。並びは選択肢の順にそろえる
+  let res = submit(env, U1, [
+    { item: 'からあげ弁当', options: ['からあげ1個追加', 'ご飯大盛り'], price: 1 },
+    { item: 'お茶' }
+  ]);
+  assert.deepEqual(res.order.myOrders.map((o) => [o.item, o.price, o.options, o.extra]), [
+    ['からあげ弁当', 550, ['ご飯大盛り', 'からあげ1個追加'], 130],
+    ['お茶', 120, undefined, undefined]
+  ]);
+  const row = activeOrders(env).find((r) => r['品名'] === 'からあげ弁当');
+  assert.equal(row['値段'], 550, '値段の列は品そのものの値段');
+  assert.equal(row['追加'], 'ご飯大盛り、からあげ1個追加');
+  assert.equal(row['追加の値段'], 130);
+
+  // 選べない追加は断る（ほかの品の追加・存在しない追加）
+  assert.throws(() => submit(env, U2, [{ item: 'お茶', options: ['ご飯大盛り'] }]), /「ご飯大盛り」は、この品では選べません/);
+  assert.throws(() => submit(env, U2, [{ item: '日替わり弁当', options: ['特盛'] }]), /「特盛」は、この品では選べません/);
+  assert.equal(activeOrders(env).length, 2, '断ったときは何も書かない');
+
+  // 花子は大盛りなしの日替わり、次郎は大盛りの日替わり
+  submit(env, U2, [{ item: '日替わり弁当' }]);
+  submit(env, U3, [{ item: '日替わり弁当', options: ['ご飯大盛り'], note: 'ソース別' }]);
+
+  const staff = as(env, U1)('apiStaffView', { dateKey: TODAY }).staff;
+  // 電話注文用の集計：追加がちがえば別の行。price は1品あたりの金額
+  assert.deepEqual(staff.summary.items.map((g) => [g.item, g.options, g.price, g.count]), [
+    ['からあげ弁当', 'ご飯大盛り、からあげ1個追加', 680, 1],
+    ['お茶', undefined, 120, 1],
+    ['日替わり弁当', undefined, 500, 1],
+    ['日替わり弁当', 'ご飯大盛り', 550, 1]
+  ]);
+  assert.equal(staff.summary.total, 680 + 120 + 500 + 550);
+  assert.match(staff.phoneText, /からあげ弁当（ご飯大盛り、からあげ1個追加） ×1/);
+  assert.match(staff.phoneText, /日替わり弁当（ご飯大盛り） ×1（ソース別×1）/);
+  // 人別：合計に追加の値段が入る
+  const ichiro = staff.people.find((p) => p.name === '見本 一郎');
+  assert.equal(ichiro.total, 800);
+  assert.deepEqual(ichiro.items[0], { id: ichiro.items[0].id, item: 'からあげ弁当', price: 550, note: '', options: 'ご飯大盛り、からあげ1個追加', extra: 130 });
+  res = as(env, U1)('apiSetPayment', { dateKey: TODAY, key: 'e:' + U1, received: 1000, paid: true });
+  assert.equal(res.staff.people.find((p) => p.name === '見本 一郎').change, 200, 'お釣りも追加込みの合計で出す');
+});
+
+test('追加の選択肢：注文した後で選び直せる。送らなければ今のまま。シートの値段が後で変わっても、注文済みの分は変えない', () => {
+  const env = start();
+  openShop(env);
+  let res = submit(env, U1, [{ item: '日替わり弁当', options: ['ご飯大盛り'] }]);
+  const id = res.order.myOrders[0].id;
+
+  // 追加の値段を後から上げる
+  const optionSheet = env.sheet('追加の選択肢');
+  const index = optionSheet.rows().findIndex((r) => r['店名'] === SHOP && r['名前'] === 'ご飯大盛り');
+  optionSheet.put(index + 2, '値段', 70);
+
+  // 備考だけ変えた（options を送らない古い画面・同じ選び方）→ 追加はそのまま
+  submit(env, U1, [{ id, note: '少なめ' }]);
+  submit(env, U1, [{ id, note: '少なめ', options: ['ご飯大盛り'] }]);
+  let row = activeOrders(env)[0];
+  assert.equal(row['追加'], 'ご飯大盛り');
+  assert.equal(row['追加の値段'], 50, '注文したときの値段のまま');
+
+  // 外す
+  res = submit(env, U1, [{ id, note: '少なめ', options: [] }]);
+  row = activeOrders(env)[0];
+  assert.equal(row['追加'], '');
+  assert.equal(row['追加の値段'], '');
+  assert.equal(res.order.myOrders[0].options, undefined);
+
+  // 付け直すと、今の値段になる
+  res = submit(env, U1, [{ id, note: '少なめ', options: ['ご飯大盛り'] }]);
+  assert.equal(res.order.myOrders[0].extra, 70);
+  assert.equal(activeOrders(env).length, 1, '取り消して足すのではなく、同じ注文を直す');
+});
+
+test('追加の選択肢：分類で対象を決められる。空欄なら全品。値段の変更は品そのものの値段だけを直す', () => {
+  const env = start();
+  openShop(env);
+  const menuSheet = env.sheet('メニュー');
+  menuSheet.put(2, '分類', '弁当');   // 日替わり弁当
+  const optionSheet = env.sheet('追加の選択肢');
+  optionSheet.putRow({ '店名': SHOP, '名前': '温め', '値段': 0, '対象': '' });
+  optionSheet.putRow({ '店名': SHOP, '名前': 'おかず増し', '値段': '１００円', '対象': '弁当' });
+  optionSheet.putRow({ '店名': SHOP, '名前': '読点、入り', '値段': 10, '対象': '' });
+  optionSheet.putRow({ '店名': SHOP, '名前': '値段なし', '値段': '時価', '対象': '' });
+  const menus = as(env, U1)('apiBootstrap').order.menus;
+  assert.deepEqual(menus.find((m) => m.item === '日替わり弁当').options.map((o) => o.name), ['ご飯大盛り', '温め', 'おかず増し']);
+  assert.deepEqual(menus.find((m) => m.item === 'お茶').options, [{ name: '温め', price: 0 }], '空欄は全品。読めない行は使わない');
+
+  submit(env, U1, [{ item: '日替わり弁当', options: ['おかず増し'] }]);
+  submit(env, U2, [{ item: '日替わり弁当' }]);
+  // 日替わりを 500 → 520 にして、今日の注文も直す（追加の値段はそのまま）
+  const res = as(env, U2)('apiChangePrice', { shop: SHOP, item: '日替わり弁当', expectedPrice: 500, newPrice: 520, fixToday: true });
+  assert.equal(res.fixed, 2, '追加のある注文も、品そのものの値段が古ければ直す');
+  const rows = activeOrders(env);
+  assert.deepEqual(rows.map((r) => [r['値段'], r['追加の値段']]), [[520, 100], [520, '']]);
+});
+
+test('追加の選択肢：担当者は追加と追加の値段を直せる。代理入力でも選べる', () => {
+  const env = start();
+  openShop(env);
+  let res = as(env, U2)('apiStaffAddOrder', { dateKey: TODAY, personName: '見本 四郎', item: { item: '日替わり弁当', options: ['ご飯大盛り'] } });
+  let shiro = res.staff.people.find((p) => p.name === '見本 四郎');
+  assert.equal(shiro.total, 550);
+  assert.throws(() => as(env, U2)('apiStaffAddOrder', { dateKey: TODAY, personName: '見本 四郎', item: { item: 'お茶', options: ['ご飯大盛り'] } }), /選べません/);
+
+  const id = shiro.items[0].id;
+  res = as(env, U2)('apiStaffUpdateOrder', { dateKey: TODAY, id, item: '日替わり弁当', price: 500, note: '', options: '特盛', extra: '１５０' });
+  shiro = res.staff.people.find((p) => p.name === '見本 四郎');
+  assert.equal(shiro.total, 650, '担当者は、シートにない追加でも書ける');
+  assert.throws(() => as(env, U2)('apiStaffUpdateOrder', { dateKey: TODAY, id, item: '日替わり弁当', price: 500, note: '', options: '特盛', extra: '-1' }), /追加の値段は数字/);
+
+  // 追加を空にすると、追加の値段も消える
+  res = as(env, U2)('apiStaffUpdateOrder', { dateKey: TODAY, id, item: '日替わり弁当', price: 500, note: '', options: '', extra: 150 });
+  assert.equal(res.staff.people.find((p) => p.name === '見本 四郎').total, 500);
+  // options を送らない古い画面からの修正では、追加を変えない
+  as(env, U2)('apiStaffUpdateOrder', { dateKey: TODAY, id, item: '日替わり弁当', price: 500, note: '', options: 'ご飯大盛り', extra: 50 });
+  res = as(env, U2)('apiStaffUpdateOrder', { dateKey: TODAY, id, item: '日替わり弁当', price: 500, note: 'メモ' });
+  assert.equal(res.staff.people.find((p) => p.name === '見本 四郎').total, 550);
 });

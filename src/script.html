@@ -372,6 +372,7 @@
     if (a.length !== b.length) return false;
     for (var i = 0; i < a.length; i++) {
       if (a[i].id !== b[i].id || a[i].item !== b[i].item || a[i].note !== b[i].note) return false;
+      if (optionKey(a[i].options) !== optionKey(b[i].options)) return false;
     }
     return true;
   }
@@ -393,7 +394,7 @@
 
   function resetCart() {
     state.cart = state.boot.order.myOrders.map(function (o) {
-      return { id: o.id, item: o.item, price: o.price, note: o.note, other: false };
+      return { id: o.id, item: o.item, price: o.price, note: o.note, options: (o.options || []).slice(), other: false };
     });
   }
 
@@ -402,8 +403,44 @@
     for (var i = 0; i < saved.length; i++) {
       var c = state.cart[i];
       if (c.id !== saved[i].id || c.note.trim() !== saved[i].note) return true;
+      if (optionKey(c.options) !== optionKey(saved[i].options)) return true;
     }
     return false;
+  }
+
+  // ---- 追加の選択肢（ご飯大盛りなど）----
+
+  /** 選んだ追加を比べるための文字 */
+  function optionKey(names) {
+    return (names || []).join('、');
+  }
+
+  /** その品で選べる追加（今日のメニューから）→ [{ name, price }] */
+  function menuOptionsFor(itemName) {
+    var m = state.boot.order.menus.filter(function (x) { return x.item === itemName; })[0];
+    return m && m.options ? m.options : [];
+  }
+
+  /**
+   * 編集中の1品の、追加の値段。
+   * 注文済みの品で選び方を変えていなければ、注文したときの値段を使う（後でシートの値段が変わっても変えない）
+   */
+  function cartExtra(c) {
+    var names = c.options || [];
+    if (names.length === 0) return 0;
+    var saved = c.id ? state.boot.order.myOrders.filter(function (o) { return o.id === c.id; })[0] : null;
+    if (saved && optionKey(saved.options) === optionKey(names)) return saved.extra || 0;
+    var choices = menuOptionsFor(c.item);
+    return names.reduce(function (sum, name) {
+      var o = choices.filter(function (x) { return x.name === name; })[0];
+      return sum + (o ? o.price : 0);
+    }, 0);
+  }
+
+  /** 追加の名前と値段の表示（例 "ご飯大盛り +50円"、無料なら "ご飯少なめ（0円）"） */
+  function optionText(o) {
+    if (o.price === null || o.price === undefined) return o.name;
+    return o.name + (o.price > 0 ? ' +' + yen(o.price) : '（0円）');
   }
 
   /** 送信していない変更があるか */
@@ -413,7 +450,7 @@
   }
 
   function cartTotal() {
-    return state.cart.reduce(function (sum, c) { return sum + c.price; }, 0);
+    return state.cart.reduce(function (sum, c) { return sum + c.price + cartExtra(c); }, 0);
   }
 
   function addToCart(item) {
@@ -448,8 +485,8 @@
     var o = state.boot.order;
     var items = state.cart.map(function (c) {
       return c.id
-        ? { id: c.id, note: c.note }
-        : { item: c.item, price: c.price, note: c.note, other: !!c.other };
+        ? { id: c.id, note: c.note, options: c.options || [] }
+        : { item: c.item, price: c.price, note: c.note, options: c.options || [], other: !!c.other };
     });
     var send = function () {
       call('apiSubmitMyOrders', { dateKey: o.dateKey, shop: o.shop.name, items: items }).then(function (res) {
@@ -1070,7 +1107,7 @@
     if (mine.length === 0) {
       return h('div', { class: 'my-status is-none' }, closed ? 'あなたの注文：ありません' : 'あなたの注文：まだ注文していません');
     }
-    var total = mine.reduce(function (sum, x) { return sum + x.price; }, 0);
+    var total = mine.reduce(function (sum, x) { return sum + x.price + (x.extra || 0); }, 0);
     return h('div', { class: 'my-status is-done' },
       'あなたの注文：' + mine.length + '品・' + yen(total) + '（注文済み）');
   }
@@ -1120,11 +1157,12 @@
         h('button', {
           class: 'menu-item',
           type: 'button',
-          onclick: function () { addToCart({ item: m.item, price: m.price, note: '', other: false }); }
+          onclick: function () { addToCart({ item: m.item, price: m.price, note: '', options: [], other: false }); }
         },
           h('span', { class: 'menu-name' },
             m.item,
-            m.changed ? h('span', { class: 'menu-changed' }, changedText(m.changed)) : null),
+            m.changed ? h('span', { class: 'menu-changed' }, changedText(m.changed)) : null,
+            m.options ? h('span', { class: 'menu-options' }, '選べる追加：' + m.options.map(optionText).join('、')) : null),
           h('span', { class: 'menu-price' }, yen(m.price)),
           h('span', { class: 'menu-add', 'aria-hidden': 'true' }, '＋')));
       row.searchText = m.item + ' ' + group;
@@ -1156,7 +1194,7 @@
         var price = parsePrice(priceInput.value);
         if (!name) { alertDialog('品名を入力してください。'); return; }
         if (price === null) { alertDialog('値段は数字で入力してください。'); return; }
-        addToCart({ item: name, price: price, note: '', other: true });
+        addToCart({ item: name, price: price, note: '', options: [], other: true });
         nameInput.value = '';
         priceInput.value = '';
       }
@@ -1300,6 +1338,43 @@
     return o.myOrders.length > 0 ? '変更を送信する' : 'この内容で注文する';
   }
 
+  /**
+   * 自分の注文の1品に付ける、追加（大盛りなど）のチェック。選べる追加が無い品では何も出さない。
+   * 締切後は、選んだものを文字で出すだけにする。
+   */
+  function renderCartOptions(c, index, closed) {
+    var chosen = c.options || [];
+    if (closed) {
+      return chosen.length > 0 ? h('div', { class: 'cart-note-text' }, '追加：' + chosen.join('、')) : null;
+    }
+    var choices = menuOptionsFor(c.item).slice();
+    // 注文した後で選べなくなった追加も、外せるように出しておく
+    chosen.forEach(function (name) {
+      if (!choices.some(function (x) { return x.name === name; })) choices.push({ name: name, price: null });
+    });
+    if (choices.length === 0) return null;
+    return h('div', { class: 'cart-options', role: 'group', 'aria-label': c.item + ' の追加' },
+      choices.map(function (opt, k) {
+        var id = 'cart-opt-' + index + '-' + k;
+        var box = h('input', {
+          id: id,
+          type: 'checkbox',
+          checked: chosen.indexOf(opt.name) >= 0,
+          onchange: function () {
+            var on = {};
+            (c.options || []).forEach(function (name) { on[name] = true; });
+            if (box.checked) on[opt.name] = true;
+            else delete on[opt.name];
+            // 並びは、選択肢の並び順にそろえる
+            c.options = choices.filter(function (x) { return on[x.name]; }).map(function (x) { return x.name; });
+            refreshCart();
+            if ($(id)) $(id).focus();   // 描き直した後も、同じチェックにいる
+          }
+        });
+        return h('label', { class: 'check option-check' }, box, h('span', null, optionText(opt)));
+      }));
+  }
+
   function renderCartCard(o, closed) {
     var status = cartStatus(o, closed);
     var card = h('section', { class: 'card', id: 'cart-card' },
@@ -1317,7 +1392,7 @@
           class: 'input',
           type: 'text',
           maxlength: state.boot.limits.noteLength,
-          placeholder: '備考（ご飯大盛りなど）',
+          placeholder: '備考（ご飯少なめ・ソース別など）',
           'aria-label': c.item + ' の備考',
           value: c.note,
           oninput: function (event) {
@@ -1329,7 +1404,7 @@
       append(card, h('div', { class: 'cart-item' },
         h('div', { class: 'cart-line' },
           h('span', { class: 'cart-name' }, c.item),
-          h('span', { class: 'cart-price' }, yen(c.price)),
+          h('span', { class: 'cart-price' }, yen(c.price + cartExtra(c))),
           closed ? null : h('button', {
             class: 'icon-btn danger',
             type: 'button',
@@ -1340,6 +1415,7 @@
               refreshCart();
             }
           }, '×')),
+        renderCartOptions(c, index, closed),
         note));
     });
     if (state.cart.length > 0) {
@@ -1575,7 +1651,7 @@
     s.summary.items.forEach(function (g) {
       append(table, h('tr', null,
         h('td', null,
-          h('div', null, g.item),
+          h('div', null, g.item, g.options ? h('span', { class: 'summary-option' }, '（' + g.options + '）') : null),
           g.notes.length > 0
             ? h('div', { class: 'summary-notes' }, g.notes.map(function (n) { return n.note + ' ×' + n.count; }).join('、'))
             : null),
@@ -1689,8 +1765,10 @@
 
     var items = h('div', { class: 'person-items' }, p.items.map(function (item) {
       return h('button', { class: 'person-item', type: 'button', title: 'この品を修正・取消', onclick: function () { openEditOrderDialog(s, p, item); } },
-        h('span', { class: 'pi-name' }, item.item, item.note ? h('span', { class: 'pi-note' }, '（' + item.note + '）') : null),
-        h('span', { class: 'pi-price' }, yen(item.price)),
+        h('span', { class: 'pi-name' }, item.item,
+          item.options ? h('span', { class: 'pi-option' }, '＋' + item.options) : null,
+          item.note ? h('span', { class: 'pi-note' }, '（' + item.note + '）') : null),
+        h('span', { class: 'pi-price' }, yen(item.price + (item.extra || 0))),
         h('span', { class: 'pi-edit' }, '修正'));
     }));
 
@@ -1828,7 +1906,9 @@
     var limits = state.boot.limits;
     var nameInput = h('input', { class: 'input', type: 'text', maxlength: limits.itemNameLength, value: item.item });
     var priceInput = h('input', { class: 'input', type: 'text', inputmode: 'numeric', maxlength: 7, value: String(item.price) });
-    var noteInput = h('input', { class: 'input', type: 'text', maxlength: limits.noteLength, value: item.note, placeholder: '備考（ご飯大盛りなど）' });
+    var noteInput = h('input', { class: 'input', type: 'text', maxlength: limits.noteLength, value: item.note, placeholder: '備考（ご飯少なめ・ソース別など）' });
+    var optionInput = h('input', { class: 'input', type: 'text', maxlength: limits.optionTextLength, value: item.options || '', placeholder: '例：ご飯大盛り（無ければ空欄）' });
+    var extraInput = h('input', { class: 'input', type: 'text', inputmode: 'numeric', maxlength: 7, value: item.extra ? String(item.extra) : '', placeholder: '0' });
     var done = function (message) {
       return function (res) {
         closeModal();
@@ -1838,8 +1918,10 @@
       };
     };
     var save = function () {
-      call('apiStaffUpdateOrder', { dateKey: s.dateKey, id: item.id, item: nameInput.value, price: priceInput.value, note: noteInput.value })
-        .then(done('注文を修正しました'), fail);
+      call('apiStaffUpdateOrder', {
+        dateKey: s.dateKey, id: item.id, item: nameInput.value, price: priceInput.value, note: noteInput.value,
+        options: optionInput.value, extra: extraInput.value
+      }).then(done('注文を修正しました'), fail);
     };
     var cancel = function () {
       confirmDialog(p.name + ' さんの「' + item.item + '」を取り消します。よろしいですか？', '取り消す', true).then(function (yes) {
@@ -1847,7 +1929,10 @@
       });
     };
     openModal(p.name + ' さんの注文',
-      [field('品名', nameInput), field('値段（円）', priceInput), field('備考', noteInput)],
+      [field('品名', nameInput), field('値段（円）', priceInput),
+        h('div', { class: 'two-col' }, field('追加', optionInput), field('追加の値段（円）', extraInput)),
+        field('備考', noteInput),
+        h('p', { class: 'muted' }, '支払う金額は「値段」＋「追加の値段」です。追加を空欄にすると、追加の値段は0円になります。')],
       [h('button', { class: 'btn btn-danger', type: 'button', onclick: cancel }, 'この品を取り消す'),
         h('button', { class: 'btn btn-primary', type: 'button', onclick: save }, '保存する')]);
   }
@@ -1866,14 +1951,32 @@
     var otherName = h('input', { class: 'input', type: 'text', maxlength: limits.itemNameLength, placeholder: '品名' });
     var otherPrice = h('input', { class: 'input', type: 'text', inputmode: 'numeric', maxlength: 7, placeholder: '値段（円）' });
     var otherBox = h('div', { class: 'two-col', hidden: select.value !== OTHER }, otherName, otherPrice);
-    picker.onchange = function () { otherBox.hidden = select.value !== OTHER; };
-    var noteInput = h('input', { class: 'input', type: 'text', maxlength: limits.noteLength, placeholder: '備考（ご飯大盛りなど）' });
+    // 選んだ品で選べる追加（大盛りなど）のチェック
+    var optionList = h('div', { class: 'cart-options' });
+    var optionField = h('div', { class: 'field' }, h('span', null, '追加'), optionList);
+    var refreshOptions = function () {
+      clear(optionList);
+      var m = s.menus.filter(function (x) { return x.item === select.value; })[0];
+      var choices = m && m.options ? m.options : [];
+      choices.forEach(function (opt) {
+        append(optionList, h('label', { class: 'check option-check' }, h('input', { type: 'checkbox', value: opt.name }), h('span', null, optionText(opt))));
+      });
+      optionField.hidden = choices.length === 0;
+    };
+    picker.onchange = function () {
+      otherBox.hidden = select.value !== OTHER;
+      refreshOptions();
+    };
+    refreshOptions();
+    var noteInput = h('input', { class: 'input', type: 'text', maxlength: limits.noteLength, placeholder: '備考（ご飯少なめ・ソース別など）' });
 
     var add = function () {
       if (!nameInput.value.trim()) { alertDialog('氏名を入力してください。'); return; }
+      var options = Array.prototype.filter.call(optionList.querySelectorAll('input'), function (box) { return box.checked; })
+        .map(function (box) { return box.value; });
       var item = select.value === OTHER
-        ? { other: true, item: otherName.value, price: otherPrice.value, note: noteInput.value }
-        : { item: select.value, note: noteInput.value };
+        ? { other: true, item: otherName.value, price: otherPrice.value, note: noteInput.value, options: [] }
+        : { item: select.value, note: noteInput.value, options: options };
       call('apiStaffAddOrder', { dateKey: s.dateKey, personName: nameInput.value, item: item }).then(function (res) {
         closeModal();
         applyResponse(res, false);
@@ -1882,7 +1985,7 @@
       }, fail);
     };
     openModal(personName ? personName + ' さんに品を追加' : '代理で注文を追加',
-      [field('氏名', nameInput), dataList, h('div', { class: 'field' }, h('span', null, '品'), picker.nodes), otherBox, field('備考', noteInput),
+      [field('氏名', nameInput), dataList, h('div', { class: 'field' }, h('span', null, '品'), picker.nodes), otherBox, optionField, field('備考', noteInput),
         s.isToday ? null : h('p', { class: 'notice' }, s.label + ' の注文として追加します。')],
       [h('button', { class: 'btn', type: 'button', onclick: closeModal }, 'やめる'),
         h('button', { class: 'btn btn-primary', type: 'button', onclick: add }, '追加する')]);

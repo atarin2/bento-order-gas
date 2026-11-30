@@ -81,6 +81,19 @@ var SHEET_DEFS = {
       '分類': '「弁当」「丼」「単品」などと書くと、注文画面のメニューに見出しとして出ます。同じ分類の品は、続けて並べます。空欄でもかまいません。'
     }
   },
+  options: {
+    name: '追加の選択肢',
+    headers: ['店名', '名前', '値段', '対象', '表示順'],
+    text: ['店名', '名前', '対象'],
+    widths: [220, 160, 80, 420, 70],
+    notes: {
+      '店名': '店シートの店名と同じ文字にします。',
+      '名前': '「ご飯大盛り」「おかず増し」など。注文するときに、品ごとにチェックを入れて選べます。読点（、）は使えません。',
+      '値段': '足される金額です。数字だけを入れます（円は付けない）。無料なら 0 です。',
+      '対象': 'この追加を選べる品です。メニューシートの「分類」か「品名」を書きます。複数あるときは、読点（、）か改行（Alt+Enter）で区切ります。空欄なら、その店のすべての品で選べます。',
+      '表示順': '小さい数字ほど前に出ます。空欄でもかまいません。'
+    }
+  },
   weekly: {
     name: '献立表',
     headers: ['店名', '開始日', '終了日', '画像'],
@@ -105,11 +118,13 @@ var SHEET_DEFS = {
   },
   orders: {
     name: '注文',
-    headers: ['注文ID', '日付', '店名', 'メール', '氏名', '品名', '値段', '備考', '状態', '入力者', '入力日時', '更新者', '更新日時'],
-    text: ['注文ID', '日付', '店名', 'メール', '氏名', '品名', '備考', '状態', '入力者', '入力日時', '更新者', '更新日時'],
-    widths: [170, 110, 180, 220, 140, 200, 70, 200, 60, 140, 160, 140, 160],
+    headers: ['注文ID', '日付', '店名', 'メール', '氏名', '品名', '値段', '備考', '状態', '入力者', '入力日時', '更新者', '更新日時', '追加', '追加の値段'],
+    text: ['注文ID', '日付', '店名', 'メール', '氏名', '品名', '備考', '状態', '入力者', '入力日時', '更新者', '更新日時', '追加'],
+    widths: [170, 110, 180, 220, 140, 200, 70, 200, 60, 140, 160, 140, 160, 180, 90],
     notes: {
-      '値段': '注文した時点の値段です。メニューの値段を後から変えても、ここは変わりません。',
+      '値段': '注文した時点の、品そのものの値段です（大盛りなどの追加の値段は「追加の値段」の列）。メニューの値段を後から変えても、ここは変わりません。',
+      '追加': '選んだ追加（ご飯大盛りなど）。複数あるときは読点（、）で区切ります。',
+      '追加の値段': '追加の分として足される金額の合計です。支払う金額は「値段」＋「追加の値段」です。',
       '状態': '「取消」の行は集計に入りません。'
     }
   },
@@ -578,6 +593,32 @@ function findMenu_(menus, item) {
   return null;
 }
 
+/**
+ * 追加の選択肢シートから、指定した店の分だけを読む。
+ * → [{ row, name, price, targets, order }]（targets は分類名・品名の一覧。空なら全品）
+ * 名前が空・長すぎる・読点を含む行や、値段が読めない行は使わない。同じ名前は最初の行だけ使う。
+ */
+function readOptions_(shopName) {
+  var seen = {};
+  var list = [];
+  readRows_(SHEET_DEFS.options).forEach(function (r) {
+    if (asText_(r['店名']) !== shopName) return;
+    var name = Logic.oneLine(asText_(r['名前']));
+    var price = Logic.checkOptionPrice(r['値段']);
+    if (!name || seen[name] || !price.ok) return;
+    if (name.length > Logic.LIMITS.optionNameLength || name.indexOf(Logic.OPTION_SEPARATOR) >= 0) return;
+    seen[name] = true;
+    list.push({
+      row: r._row,
+      name: name,
+      price: price.value,
+      targets: Logic.splitOptionTargets(asText_(r['対象'])),
+      order: asNumber_(r['表示順'])
+    });
+  });
+  return sortByOrder_(list);
+}
+
 /** 献立表シートから、その店・その日に当てはまる行を探す（複数あれば開始日が新しいもの） */
 function findWeekly_(shopName, dateKey) {
   var best = null;
@@ -616,7 +657,12 @@ function readDaily_(dateKey) {
   return found;
 }
 
-/** 注文シート（期間指定）→ [{ row, id, dateKey, shop, email, name, item, price, note, status }] */
+/**
+ * 注文シート（期間指定）→ [{ row, id, dateKey, shop, email, name, item, price, note, options, extra, status }]
+ *   price   : 品そのものの値段
+ *   options : 追加（例 "ご飯大盛り"）。無ければ空文字
+ *   extra   : 追加の値段（無ければ 0）。支払う金額は price + extra
+ */
 function readOrders_(fromKey, toKey) {
   return readRowsByDate_(SHEET_DEFS.orders, fromKey, toKey)
     .map(function (r) {
@@ -630,6 +676,8 @@ function readOrders_(fromKey, toKey) {
         item: asText_(r['品名']),
         price: asNumber_(r['値段']) || 0,
         note: asText_(r['備考']),
+        options: asText_(r['追加']),
+        extra: asNumber_(r['追加の値段']) || 0,
         status: asText_(r['状態']),
         updatedAt: asText_(r['更新日時'])
       };
